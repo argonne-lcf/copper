@@ -313,7 +313,7 @@ if [ "${profile_snapshot_interval_s}" -gt 0 ]; then
 fi
 
 options=(
-  -tpath / -vpath "${CU_FUSE_MNT_VIEWDIR}"
+  -f -tpath / -vpath "${CU_FUSE_MNT_VIEWDIR}"
   -log_level "${log_level}" -log_type "${log_type}" -log_output_dir "${log_dir}"
   -net_type "${net_type}" -trees "${trees}" -nf "${node_file_copy}"
   -max_cacheable_byte_size "${max_cacheable_byte_size}"
@@ -353,8 +353,19 @@ cleanup_failed_launch() {
 }
 
 launch_epoch=$(date +%s)
-if ! srun --overlap -N "${SLURM_NNODES}" --ntasks-per-node=1 --cpu-bind=none bash -c "${CMD}"; then
-  echo "Copper rank startup failed"
+# Frontier (Slurm): match the previous Frontier launcher. cu_fuse runs in the
+# foreground (-f) inside a backgrounded srun step that stays alive for the job.
+# A blocking srun with a self-daemonizing cu_fuse lets Slurm reap the daemon
+# when the step ends (no mount ever appears).
+srun --overlap -N "${SLURM_NNODES}" --ntasks-per-node=1 --cpus-per-task=2 --cpu-bind=verbose,none \
+  bash -c "${CMD}" > "${logs_dir}/cu_fuse-srun.out" 2>&1 &
+copper_srun_pid=$!
+echo "cu_fuse srun step started in background (pid ${copper_srun_pid}); output: ${logs_dir}/cu_fuse-srun.out"
+sleep 2
+if ! kill -0 "${copper_srun_pid}" 2>/dev/null; then
+  wait "${copper_srun_pid}"; copper_srun_rc=$?
+  echo "Copper rank startup failed: srun step exited early (rc=${copper_srun_rc})"
+  tail -n 20 "${logs_dir}/cu_fuse-srun.out"
   cleanup_failed_launch
   exit 1
 fi
