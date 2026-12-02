@@ -363,11 +363,17 @@ copper_srun_pid=$!
 echo "cu_fuse srun step started in background (pid ${copper_srun_pid}); output: ${logs_dir}/cu_fuse-srun.out"
 sleep 2
 if ! kill -0 "${copper_srun_pid}" 2>/dev/null; then
-  wait "${copper_srun_pid}"; copper_srun_rc=$?
-  echo "Copper rank startup failed: srun step exited early (rc=${copper_srun_rc})"
-  tail -n 20 "${logs_dir}/cu_fuse-srun.out"
-  cleanup_failed_launch
-  exit 1
+  copper_srun_rc=0
+  wait "${copper_srun_pid}" || copper_srun_rc=$?
+  if [ "${copper_srun_rc}" -ne 0 ]; then
+    echo "Copper rank startup failed: srun step exited early (rc=${copper_srun_rc})"
+    tail -n 20 "${logs_dir}/cu_fuse-srun.out"
+    cleanup_failed_launch
+    exit 1
+  fi
+  # A clean early exit (e.g. a self-daemonizing cu_fuse) is not judged here;
+  # the readiness barrier below verifies mount + RPC on every node.
+  echo "cu_fuse srun step exited early with rc=0; deferring to readiness barrier"
 fi
 
 echo "sleeping for ${sleeptime} s (minimum backward-compatible delay)"
