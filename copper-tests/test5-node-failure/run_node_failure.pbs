@@ -1,0 +1,95 @@
+#!/bin/bash
+#PBS -l select=8:ncpus=208
+#PBS -l walltime=00:30:00
+#PBS -A datascience
+#PBS -l filesystems=home_fs:tegu_fs
+#PBS -q workq
+#PBS -k doe
+#PBS -j oe
+#
+# Node-failure / tree-rebuild test.
+#  1. Start-up prefilter: a fake unreachable host is added to the node list;
+#     the launcher must report NODE_FAILURE at start and launch on the rest.
+#  2. Runtime failure: SIGKILL cu_fuse on rank 1 (parent of rank 3 in the
+#     binary tree). A cold read on rank 3 must still succeed (failover to the
+#     next ancestor, rank 0) and the daemon must log NODE_FAILURE + rebuilt tree.
+#  3. Health checks (-C 30 here, default 120): a leaf whose dead parent is
+#     never touched by I/O must still detect it within 2 sweeps.
+set -uo pipefail
+: "${COPPER_ROOT:?set COPPER_ROOT}"
+: "${TEST_DIR:?set TEST_DIR}"
+HC=${HC:-30}
+source "${COPPER_ROOT}/../env.sh"
+cd "${TEST_DIR}"
+job=${PBS_JOBID%%.*}
+out=${TEST_DIR}/results/${job}; mkdir -p "${out}"
+exec > >(tee "${out}/driver.log") 2>&1
+ts() { date +%s.%N; }
+say() { echo "[$(date +%T)] $*"; }
+
+mapfile -t HOSTS < <(awk '{h=$1; sub(/\..*$/,"",h); if(!s[h]++) print h}' "${PBS_NODEFILE}")
+N=${#HOSTS[@]}
+say "hosts(${N}): ${HOSTS[*]}"
+
+# 1) prefilter: fake host appended
+nodes_with_dead=${out}/nodes_with_dead.txt
+{ cat "${PBS_NODEFILE}"; echo x9999c9s9b9n9.hsn.cm.sunspot.alcf.anl.gov; } > "${nodes_with_dead}"
+data=${TEST_DIR}/data; mkdir -p "${data}"
+for i in $(seq 0 15); do [ -s "${data}/f${i}" ] || head -c 1048576 /dev/urandom > "${data}/f${i}"; done
+md5sum "${data}"/f* > "${out}/data.md5"
+
+MNT=/tmp/${USER}/copper
+t0=$(ts)
+PBS_NODEFILE="${nodes_with_dead}" bash "${COPPER_ROOT}/scripts/launch_copper_aurora.sh" \
+  -d "${out}/copper-logs" -a discover -C "${HC}" -l 3 -s 5 -R 120
+launch_rc=$?
+say "launch_rc=${launch_rc} launch_s=$(echo "$(ts) - ${t0}" | bc)"
+logroot=${out}/copper-logs/${job}
+[ ${launch_rc} -eq 0 ] || { say "LAUNCH FAILED"; exit 1; }
+
+rd() { # host file -> md5 via copper mount
+  clush -w "$1" "md5sum ${MNT}$2 | cut -d' ' -f1" 2>&1 | awk -F': ' '{print $2}'
+}
+want() { grep " $1\$" "${out}/data.md5" | cut -d' ' -f1; }
+
+# baseline read on all nodes
+for h in "${HOSTS[@]}"; do
+  got=$(rd "$h" "${data}/f0"); say "baseline ${h} f0 $([ "$got" = "$(want "${data}/f0")" ] && echo OK || echo "BAD:$got")"
+done
+
+# 2) kill rank 1 (the HEALTHY node order == node_file order)
+victim=${HOSTS[1]}; reader=${HOSTS[3]:-${HOSTS[$((N-1))]}}
+# Rank 4 is the victim's other child (binary tree). It does no I/O until after
+# the health-check window, so only the health check can detect the failure.
+idle=${HOSTS[4]:-}
+say "SIGKILL cu_fuse on ${victim}"
+clush -w "${victim}" "pkill -KILL -u \$(id -u) -x cu_fuse; sleep 1; pgrep -u \$(id -u) -x cu_fuse || echo killed"
+tk=$(ts)
+t1=$(ts); got=$(rd "${reader}" "${data}/f1"); t2=$(ts)
+say "post-kill cold read ${reader} f1 $([ "$got" = "$(want "${data}/f1")" ] && echo OK || echo "BAD:$got") took=$(echo "$t2 - $t1" | bc)s"
+for h in "${HOSTS[@]}"; do
+  [ "$h" = "$victim" ] || [ "$h" = "$idle" ] && continue
+  got=$(rd "$h" "${data}/f2"); say "post-kill read ${h} f2 $([ "$got" = "$(want "${data}/f2")" ] && echo OK || echo "BAD:$got")"
+done
+
+# 3) health checks: wait up to 2 sweeps + slack, then collect detection lines
+sleep $((2 * HC + 20))
+say "elapsed since kill: $(echo "$(ts) - ${tk}" | bc)s"
+grep -rh "NODE_FAILURE\|MEMBERSHIP_UPDATE\|missed probe" "${logroot}" 2>/dev/null | cut -c1-400 | tee "${out}/node_failure_lines.txt"
+say "detecting daemons: $(grep -rl "NODE_FAILURE node=${victim%-hsn*}" "${logroot}" 2>/dev/null | wc -l)"
+if [ -n "${idle}" ]; then
+  il=$(ls "${logroot}"/logs/${idle%-hsn*}-*-output.log 2>/dev/null | head -1)
+  say "idle child ${idle} health-check detection: $(grep -c "NODE_FAILURE node=${victim%-hsn*}.*detected_by=health_check" "${il}" 2>/dev/null) line(s); first: $(grep -m1 "NODE_FAILURE" "${il}" | cut -c1-60)"
+fi
+
+# reads after detection (fast path through rebuilt tree)
+for h in "${HOSTS[@]}"; do
+  [ "$h" = "$victim" ] && continue
+  t1=$(ts); got=$(rd "$h" "${data}/f3"); t2=$(ts)
+  say "post-rebuild read ${h} f3 $([ "$got" = "$(want "${data}/f3")" ] && echo OK || echo "BAD:$got") took=$(echo "$t2 - $t1" | bc)s"
+done
+
+clush -w "${victim}" "fusermount3 -u -z ${MNT}" 2>/dev/null
+bash "${COPPER_ROOT}/scripts/stop_copper_aurora.sh" -d "${out}/copper-logs" > "${out}/stop.log" 2>&1; say "stop_rc=$?"
+tail -20 "${out}/stop.log"
+say DONE

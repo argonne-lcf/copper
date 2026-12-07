@@ -100,4 +100,32 @@ class ShutdownTests(unittest.TestCase):
             self.assertTrue(all(r['ok'] and r['host'] == h for h, r in result['nodes'].items()))
             self.assertLess(elapsed, 4, 'eight 1 s host stops must overlap, not run serially')
 
+    def test_reported_dead_host_is_failed_before_stop_not_shutdown_failure(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as td:
+            hosts = ['host-a', 'host-b', 'host-c']
+            manifest = Path(td)/'daemon-identity.json'
+            manifest.write_text(json.dumps({'schema_version': 1, 'job_id': 'j', 'expected_hosts': hosts, 'nodes': {h: {} for h in hosts}})); manifest.chmod(0o600)
+            reports = Path(td)/'logs'/'membership'/'reports'; reports.mkdir(parents=True)
+            line = {'reporter': 'host-c', 'failed_host': 'host-b', 'failed_addr': 'x', 'detected_by': 'forward',
+                    'reason': 'timed out', 'generation': 1, 'new_parent': 'host-a', 'written_at': 100}
+            (reports/'host-c-1.jsonl').write_text(json.dumps(line) + '\n')
+            fakebin = Path(td)/'bin'; fakebin.mkdir()
+            clush = fakebin/'clush'
+            clush.write_text('#!/bin/bash\n[ "$2" = host-b ] && { echo unreachable >&2; exit 1; }\n'
+                             'printf \'{"host":"%s","job_id":"j","ok":true}\\n\' "$2"\n'); clush.chmod(0o755)
+            env = dict(os.environ, PATH=f"{fakebin}:{os.environ['PATH']}")
+            run = lambda: subprocess.run([sys.executable, str(HELPER), '--scheduler', 'aurora', '--manifest', str(manifest), '--job-id', 'j'], env=env, capture_output=True, text=True)
+            p = run()
+            self.assertEqual(p.returncode, 0, p.stderr + p.stdout)
+            result = json.loads(p.stdout)
+            self.assertEqual(result['failed_before_stop'], ['host-b'])
+            self.assertEqual(result['nodes']['host-b']['failed_before_stop']['reporters'], ['host-c'])
+            self.assertTrue(result['nodes']['host-a']['ok'] and result['nodes']['host-c']['ok'])
+            # An unreported unreachable host still fails the shutdown.
+            (reports/'host-c-1.jsonl').unlink()
+            p = run()
+            self.assertNotEqual(p.returncode, 0)
+            self.assertNotIn('failed_before_stop', json.loads(p.stdout))
+
 if __name__ == '__main__': unittest.main()

@@ -127,7 +127,41 @@ def stop_cluster(data, args):
     with ThreadPoolExecutor(max_workers=workers) as pool:
         receipts = list(pool.map(lambda host: stop_host(host, args), hosts))
     nodes = dict(zip(hosts, receipts))
-    return {'job_id': args.job_id, 'ok': all(r['ok'] for r in nodes.values()), 'nodes': nodes}
+    failed = load_failure_reports(Path(args.manifest).absolute().parent)
+    # A host that daemons reported dead during the run is expected to be
+    # unreachable at stop time: record it as failed_before_stop and do not let
+    # it fail the shutdown of the surviving hosts.
+    for host, receipt in nodes.items():
+        if host in failed and not receipt['ok']:
+            receipt['failed_before_stop'] = failed[host]
+    ok = all(r['ok'] or 'failed_before_stop' in r for r in nodes.values())
+    result = {'job_id': args.job_id, 'ok': ok, 'nodes': nodes}
+    if failed:
+        result['failed_before_stop'] = sorted(h for h in failed if h in nodes and not nodes[h]['ok'])
+        result['reported_node_failures'] = failed
+    return result
+
+
+def load_failure_reports(job_dir):
+    """failed host -> first report, from <job>/logs/membership/reports/*.jsonl."""
+    failed = {}
+    for path in sorted((Path(job_dir) / 'logs' / 'membership' / 'reports').glob('*.jsonl')):
+        try:
+            lines = path.read_text().splitlines()
+        except OSError:
+            continue
+        for line in lines:
+            try:
+                r = json.loads(line)
+            except ValueError:
+                continue
+            host = r.get('failed_host')
+            if isinstance(host, str) and host:
+                prev = failed.get(host)
+                if prev is None or r.get('written_at', 0) < prev.get('written_at', 0):
+                    failed[host] = {k: r.get(k) for k in ('reporter', 'detected_by', 'reason', 'written_at')}
+                failed[host]['reporters'] = sorted(set(failed[host].get('reporters', []) + [r.get('reporter')]))
+    return failed
 
 
 def stop_host(host, args):

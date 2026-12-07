@@ -197,7 +197,14 @@ prepare_address_book_from_discovery() {
     echo "PALS mpiexec not found (load cray-pals); cannot run address-book discovery" >&2
     return 127
   fi
-  "${launcher}" -n "${nnodes}" -ppn 1 --hostfile "${node_file_copy}" "${DISCOVERY_HELPER}" > "${prepared_address_book_full_output}" || return $?
+  # PALS accepts the PBS_NODEFILE FQDNs (and bare xname) but rejects the
+  # short "-hsn0" form in node_file_copy, so pass the original lines of the
+  # healthy hosts (measured on Sunspot, job 12486903).
+  local discovery_hostfile=${logs_dir}/discovery_hostfile.txt
+  awk 'NR==FNR {ok[$1]=1; next} {h=$1; sub(/\..*$/, "", h); if ((h in ok) && !seen[h]++) print $1}' \
+    "${node_file_copy}" "${PBS_NODEFILE}" > "${discovery_hostfile}" || return 1
+  [ "$(wc -l < "${discovery_hostfile}")" -eq "${nnodes}" ] || { echo "discovery hostfile does not match healthy node list"; return 1; }
+  "${launcher}" -n "${nnodes}" -ppn 1 --hostfile "${discovery_hostfile}" "${DISCOVERY_HELPER}" > "${prepared_address_book_full_output}" || return $?
 
   cat > "${select_discovered_address_book_awk}" <<'EOF'
 BEGIN {
@@ -449,7 +456,9 @@ if [ "${readiness_rc}" -eq 0 ]; then
   if ! NODE_FILE="${node_file_copy}" JOB_DIR="${log_dir}" EXPECTED_MOUNT="${CU_FUSE_MNT_VIEWDIR}" python3 - <<'IDENTITY'
 import json, os, pathlib, re, stat, tempfile
 root = pathlib.Path(os.environ['COPPER_DAEMON_IDENTITY_DIR'])
-hosts = list(dict.fromkeys(h.split('.', 1)[0] for h in pathlib.Path(os.environ['NODE_FILE']).read_text().split()))
+# Daemon records are keyed by gethostname(); Sunspot's PBS_NODEFILE names the
+# hsn0 interface (x...n0-hsn0.hsn...), so drop the -hsnN suffix.
+hosts = list(dict.fromkeys(re.sub(r'-hsn[0-9]+$', '', h.split('.', 1)[0]) for h in pathlib.Path(os.environ['NODE_FILE']).read_text().split()))
 if not hosts or any(not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]*', h) for h in hosts):
     raise ValueError('invalid exact expected hosts')
 nodes = {}
