@@ -89,14 +89,42 @@ def atomic_json(path, payload):
             os.unlink(temp_name)
 
 
-def registration_data(directory, hosts, since_epoch=None):
+def index_logs(directory, suffix, hosts):
+    """One directory listing per call instead of one glob per host (glob per host is O(N^2) on Lustre).
+
+    Matches the previous f"{host}*{suffix}" semantics at '-' / '.' boundaries; hostnames may contain '-'.
+    """
+    index = {}
+    if not directory:
+        return index
+    wanted = set(hosts)
+    try:
+        entries = list(os.scandir(directory))
+    except OSError:
+        return index
+    for entry in entries:
+        name = entry.name
+        if not name.endswith(suffix):
+            continue
+        cuts = [i for i, ch in enumerate(name) if ch in "-."] + [len(name)]
+        for cut in cuts:
+            if name[:cut] in wanted:
+                index.setdefault(name[:cut], []).append(pathlib.Path(entry.path))
+    return index
+
+
+def registration_data(directory, hosts, since_epoch=None, cache=None):
     values = {}
     if not directory:
         return values, None
     pattern = re.compile(r"provider registration completed after\s+(\d+)\s+us")
-    root = pathlib.Path(directory)
+    index = index_logs(directory, "-output.log", hosts)
+    cache = {} if cache is None else cache
     for host in hosts:
-        candidates = list(root.glob(f"{host}*-output.log"))
+        if host in cache:
+            values[host] = cache[host]
+            continue
+        candidates = index.get(host, [])
         for candidate in candidates:
             try:
                 if since_epoch is not None and candidate.stat().st_mtime < since_epoch:
@@ -105,7 +133,7 @@ def registration_data(directory, hosts, since_epoch=None):
                     for line in stream:
                         match = pattern.search(line)
                         if match:
-                            values[host] = int(match.group(1))
+                            values[host] = cache[host] = int(match.group(1))
                             break
             except OSError:
                 continue
@@ -123,9 +151,9 @@ def failed_daemons(directory, hosts, since_epoch=None):
     failed = {}
     if not directory:
         return failed
-    root = pathlib.Path(directory)
+    index = index_logs(directory, "-startup.jsonl", hosts)
     for host in hosts:
-        for candidate in root.glob(f"{host}*-startup.jsonl"):
+        for candidate in index.get(host, []):
             try:
                 if since_epoch is not None and candidate.stat().st_mtime < since_epoch:
                     continue
@@ -158,6 +186,8 @@ def main(argv=None):
     parser.add_argument("--timeout", type=float, default=120.0)
     parser.add_argument("--backoff", type=float, default=2.0)
     parser.add_argument("--manifest", required=True)
+    parser.add_argument("--fanout", type=int, default=int(os.environ.get("COPPER_CLUSH_FANOUT", "256")),
+                        help="clush fanout for the probe sweep (Aurora system default is 64)")
     args = parser.parse_args(argv)
     if args.timeout < 0 or args.backoff < 0 or args.provider_id < 0 or args.provider_id > 65535:
         parser.error("timeout/backoff must be non-negative and provider-id must be 0-65535")
@@ -172,22 +202,33 @@ def main(argv=None):
     attempt = 0
     results = {}
     malformed = []
+    registration_cache = {}
+    timings = []
     while True:
         attempt += 1
+        t_probe = time.monotonic()
         completed = subprocess.run(
-            ["clush", "--hostfile", args.hostfile,
+            ["clush", "-f", str(max(1, args.fanout)), "--hostfile", args.hostfile,
              remote_probe(args.mount, args.rpc_probe_helper, args.network_type, args.provider_id,
                           args.address_book, args.probe_path, args.profile_glob)],
             universal_newlines=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, check=False,
         )
+        t_parse = time.monotonic()
         results, malformed = parse_results(completed.stdout, set(hosts))
-        registrations, quantiles = registration_data(args.registration_dir, hosts, args.registration_since_epoch)
+        t_reg = time.monotonic()
+        registrations, quantiles = registration_data(args.registration_dir, hosts, args.registration_since_epoch,
+                                                     registration_cache)
+        t_done = time.monotonic()
+        timings.append({"probe_sweep_s": round(t_parse - t_probe, 3), "parse_s": round(t_reg - t_parse, 3),
+                        "registration_telemetry_s": round(t_done - t_reg, 3)})
         for host in hosts:
             if host in results:
                 results[host]["registration_us"] = registrations.get(host)
         ready = sorted(host for host in hosts if results.get(host, {}).get("ready"))
         missing = sorted(set(hosts) - set(ready))
         print(f"readiness attempt={attempt} ready={len(ready)}/{len(hosts)} missing={','.join(missing) or '-'}")
+        print("readiness timing attempt={} fanout={} probe_sweep_s={probe_sweep_s} parse_s={parse_s} "
+              "registration_telemetry_s={registration_telemetry_s}".format(attempt, args.fanout, **timings[-1]))
         if malformed:
             print("malformed readiness output: " + " | ".join(malformed), file=sys.stderr)
             break
@@ -216,6 +257,8 @@ def main(argv=None):
         "probe_path": args.probe_path,
         "profile_glob": args.profile_glob,
         "attempts": attempt,
+        "fanout": args.fanout,
+        "attempt_timings": timings,
         "registration_quantiles_us": quantiles,
         "counts": {
             "expected": len(hosts),

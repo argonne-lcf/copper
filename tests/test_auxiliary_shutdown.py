@@ -81,4 +81,23 @@ class ShutdownTests(unittest.TestCase):
                 self.assertEqual(set(result['nodes']), {'host-a', 'host-b'})
                 self.assertTrue(all(not r['ok'] for r in result['nodes'].values()))
 
+    def test_distributed_stop_runs_hosts_concurrently(self):
+        import tempfile, time
+        with tempfile.TemporaryDirectory() as td:
+            hosts = [f'host-{i}' for i in range(8)]
+            manifest = Path(td)/'manifest.json'
+            manifest.write_text(json.dumps({'schema_version': 1, 'job_id': 'j', 'expected_hosts': hosts, 'nodes': {h: {} for h in hosts}})); manifest.chmod(0o600)
+            fakebin = Path(td)/'bin'; fakebin.mkdir()
+            clush = fakebin/'clush'
+            clush.write_text('#!/bin/bash\nsleep 1\nprintf \'{"host":"%s","job_id":"j","ok":true}\\n\' "$2"\n'); clush.chmod(0o755)
+            env = dict(os.environ, PATH=f"{fakebin}:{os.environ['PATH']}")
+            t = time.monotonic()
+            p = subprocess.run([sys.executable, str(HELPER), '--scheduler', 'aurora', '--manifest', str(manifest), '--job-id', 'j'], env=env, capture_output=True, text=True)
+            elapsed = time.monotonic() - t
+            self.assertEqual(p.returncode, 0, p.stderr + p.stdout)
+            result = json.loads(p.stdout)
+            self.assertEqual(set(result['nodes']), set(hosts))
+            self.assertTrue(all(r['ok'] and r['host'] == h for h, r in result['nodes'].items()))
+            self.assertLess(elapsed, 4, 'eight 1 s host stops must overlap, not run serially')
+
 if __name__ == '__main__': unittest.main()

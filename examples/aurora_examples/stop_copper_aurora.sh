@@ -89,5 +89,5 @@ EOF
 chmod 700 "${cleanup_helper}"
 
 echo "Stopping Copper Gracefully On All Nodes : Start"
-clush --hostfile "${hostfile}" "bash '${cleanup_helper}' '${CU_FUSE_MNT_VIEWDIR}' || true" || true
+clush -f "${COPPER_CLUSH_FANOUT:-256}" --hostfile "${hostfile}" "bash '${cleanup_helper}' '${CU_FUSE_MNT_VIEWDIR}' || true" || true
 echo "Stopping Copper Gracefully On All Nodes : End"

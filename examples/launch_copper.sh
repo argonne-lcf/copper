@@ -47,9 +47,9 @@ echo "net_type                   : ${net_type}"
 mkdir -p "${log_dir}" #only on head node
 SLURM_NODEFILE=${log_dir}/node_file.txt
 scontrol show hostnames "$SLURM_JOB_NODELIST" > "$SLURM_NODEFILE"
-clush --hostfile "${SLURM_NODEFILE}" "fusermount3 -u ${CU_FUSE_MNT_VIEWDIR}" >/dev/null 2>&1
-clush --hostfile "${SLURM_NODEFILE}" "rm -rf ${CU_FUSE_MNT_VIEWDIR}" >/dev/null 2>&1
-clush --hostfile "${SLURM_NODEFILE}" "mkdir -p ${CU_FUSE_MNT_VIEWDIR}" >/dev/null 2>&1 # on all compute nodes
+clush -f "${COPPER_CLUSH_FANOUT:-256}" --hostfile "${SLURM_NODEFILE}" "fusermount3 -u ${CU_FUSE_MNT_VIEWDIR}" >/dev/null 2>&1
+clush -f "${COPPER_CLUSH_FANOUT:-256}" --hostfile "${SLURM_NODEFILE}" "rm -rf ${CU_FUSE_MNT_VIEWDIR}" >/dev/null 2>&1
+clush -f "${COPPER_CLUSH_FANOUT:-256}" --hostfile "${SLURM_NODEFILE}" "mkdir -p ${CU_FUSE_MNT_VIEWDIR}" >/dev/null 2>&1 # on all compute nodes
 # clush --hostfile "${SLURM_NODEFILE}" "ls -lah  ${CU_FUSE_MNT_VIEWDIR}/" 
 # sleep "${sleeptime}"s # add 60s if you are running on more than 2k nodes
 

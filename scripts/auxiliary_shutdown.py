@@ -115,36 +115,49 @@ def stop_local(record, timeout):
 
 
 def stop_cluster(data, args):
-    import re, subprocess, shlex
-    nodes = {}
-    for host in data['expected_hosts']:
-        receipt = {'host': host, 'job_id': args.job_id, 'ok': False}
-        try:
-            if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]*', host):
-                raise ValueError('invalid host')
-            remote = ['python3', str(Path(__file__).resolve()), '--manifest', str(Path(args.manifest).absolute()),
-                      '--job-id', args.job_id, '--local', '--timeout', str(args.timeout)]
-            if args.scheduler == 'aurora':
-                remote_command = ' '.join(shlex.quote(part) for part in remote)
-                command = ['clush', '-w', host, '-N', remote_command]
-            elif args.scheduler == 'frontier':
-                command = ['srun', '--overlap', '--kill-on-bad-exit=0', '-N', '1', '-n', '1',
-                           '--ntasks-per-node=1', '--cpu-bind=none', '--nodelist', host, *remote]
-            else:
-                raise ValueError('--scheduler is required for distributed shutdown')
-            result = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                    universal_newlines=True, timeout=3 * args.timeout + 10)
-            received = json.loads(result.stdout)
-            if received.get('host') != host or received.get('job_id') != args.job_id:
-                raise ValueError('receipt identity mismatch')
-            receipt.update(received)
-            if result.returncode or received.get('ok') is not True:
-                receipt['ok'] = False
-                receipt['transport_error'] = result.stderr.strip() or 'remote failure'
-        except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
-            receipt['error'] = str(exc)
-        nodes[host] = receipt
+    """Stop every manifest host concurrently; one validated receipt per host."""
+    import os
+    from concurrent.futures import ThreadPoolExecutor
+    hosts = data['expected_hosts']
+    try:
+        workers = int(os.environ.get('COPPER_STOP_PARALLELISM', '256'))
+    except ValueError:
+        workers = 256
+    workers = max(1, min(workers, len(hosts)))
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        receipts = list(pool.map(lambda host: stop_host(host, args), hosts))
+    nodes = dict(zip(hosts, receipts))
     return {'job_id': args.job_id, 'ok': all(r['ok'] for r in nodes.values()), 'nodes': nodes}
+
+
+def stop_host(host, args):
+    import re, subprocess, shlex
+    receipt = {'host': host, 'job_id': args.job_id, 'ok': False}
+    try:
+        if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]*', host):
+            raise ValueError('invalid host')
+        remote = ['python3', str(Path(__file__).resolve()), '--manifest', str(Path(args.manifest).absolute()),
+                  '--job-id', args.job_id, '--local', '--timeout', str(args.timeout)]
+        if args.scheduler == 'aurora':
+            remote_command = ' '.join(shlex.quote(part) for part in remote)
+            command = ['clush', '-w', host, '-N', remote_command]
+        elif args.scheduler == 'frontier':
+            command = ['srun', '--overlap', '--kill-on-bad-exit=0', '-N', '1', '-n', '1',
+                       '--ntasks-per-node=1', '--cpu-bind=none', '--nodelist', host, *remote]
+        else:
+            raise ValueError('--scheduler is required for distributed shutdown')
+        result = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                universal_newlines=True, timeout=3 * args.timeout + 10)
+        received = json.loads(result.stdout)
+        if received.get('host') != host or received.get('job_id') != args.job_id:
+            raise ValueError('receipt identity mismatch')
+        receipt.update(received)
+        if result.returncode or received.get('ok') is not True:
+            receipt['ok'] = False
+            receipt['transport_error'] = result.stderr.strip() or 'remote failure'
+    except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
+        receipt['error'] = str(exc)
+    return receipt
 
 
 def main():
