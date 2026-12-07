@@ -57,6 +57,34 @@ printf 'node-b: COPPER_READY mount=ok rpc=ok path=ok profile=ok\\n'
             env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=10,
         )
 
+    def test_probe_sweep_uses_requested_fanout_and_records_timing(self):
+        args_log = self.work / "clush-args"
+        self._write_executable(self.fakebin / "clush", f"""#!/bin/bash
+printf '%s\\n' "$*" > {args_log!s}
+printf 'node-a: COPPER_READY mount=ok rpc=ok path=ok profile=ok\\n'
+printf 'node-b: COPPER_READY mount=ok rpc=ok path=ok profile=ok\\n'
+""")
+        result = self.run_tool("--fanout", "512")
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertTrue(args_log.read_text().startswith("-f 512 --hostfile"), args_log.read_text())
+        manifest = json.loads(self.manifest.read_text())
+        self.assertEqual(manifest["fanout"], 512)
+        self.assertIn("probe_sweep_s", manifest["attempt_timings"][0])
+
+    def test_registration_index_keeps_hyphenated_hostnames_distinct(self):
+        self.hostfile.write_text("x1-a\nx1-ab\n")
+        logs = self.work / "logs"; logs.mkdir()
+        (logs / "x1-a-11-output.log").write_text("provider registration completed after 100 us\n")
+        (logs / "x1-ab-12-output.log").write_text("provider registration completed after 300 us\n")
+        self._write_executable(self.fakebin / "clush", """#!/bin/bash
+printf 'x1-a: COPPER_READY mount=ok rpc=ok path=ok profile=ok\\n'
+printf 'x1-ab: COPPER_READY mount=ok rpc=ok path=ok profile=ok\\n'
+""")
+        result = self.run_tool("--registration-dir", str(logs))
+        self.assertEqual(result.returncode, 0, result.stdout)
+        nodes = json.loads(self.manifest.read_text())["nodes"]
+        self.assertEqual((nodes["x1-a"]["registration_us"], nodes["x1-ab"]["registration_us"]), (100, 300))
+
     def test_daemon_reported_startup_failure_stops_waiting(self):
         self._write_executable(self.fakebin / "clush", """#!/bin/bash
 printf 'node-a: COPPER_READY mount=ok rpc=ok path=ok profile=ok\\n'

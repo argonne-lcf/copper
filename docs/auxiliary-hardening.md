@@ -66,7 +66,8 @@ is read back. No recursive deletion, mount-directory removal, broad signals,
 lazy unmount, or success suppression occurs. Missing/recycled/dead identities
 fail conservatively rather than pretending cleanup succeeded.
 
-Distributed mode invokes clush or one-host srun sequentially, with a transport
+Distributed mode invokes clush or one-host srun per host concurrently
+(`COPPER_STOP_PARALLELISM`, default 256 hosts at a time), each with a transport
 timeout. It validates one JSON receipt per expected host and returns an aggregate
 `nodes` map; any remote/transport/receipt/cleanup failure is nonzero. `--local`
 executes on the current host and prints one receipt. `--timeout` defaults to 10

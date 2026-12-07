@@ -173,9 +173,9 @@ echo "net_type                   : ${net_type}"
 
 mkdir -p "${logs_dir}" "${tables_dir}/final" "${profiling_final_dir}" "${profiling_cluster_dir}"
 cp "${PBS_NODEFILE}" "${node_file_copy}"
-clush --hostfile "${node_file_copy}" "fusermount3 -u ${CU_FUSE_MNT_VIEWDIR}" >/dev/null 2>&1
-clush --hostfile "${node_file_copy}" "rm -rf ${CU_FUSE_MNT_VIEWDIR}" >/dev/null 2>&1
-clush --hostfile "${node_file_copy}" "mkdir -p ${CU_FUSE_MNT_VIEWDIR}" >/dev/null 2>&1
+clush -f "${COPPER_CLUSH_FANOUT:-256}" --hostfile "${node_file_copy}" "fusermount3 -u ${CU_FUSE_MNT_VIEWDIR}" >/dev/null 2>&1
+clush -f "${COPPER_CLUSH_FANOUT:-256}" --hostfile "${node_file_copy}" "rm -rf ${CU_FUSE_MNT_VIEWDIR}" >/dev/null 2>&1
+clush -f "${COPPER_CLUSH_FANOUT:-256}" --hostfile "${node_file_copy}" "mkdir -p ${CU_FUSE_MNT_VIEWDIR}" >/dev/null 2>&1
 
 rm -f "${prepared_address_book}" "${prepared_address_book_full_output}" "${prepare_address_book_awk}" "${select_discovered_address_book_awk}"
 
@@ -224,7 +224,7 @@ read -r -d '' CMD <<EOM
 numactl --physcpubind=${physcpubind} ${CUPATH} ${options}
 EOM
 
-clush --hostfile "${node_file_copy}" "${CMD}"
+clush -f "${COPPER_CLUSH_FANOUT:-256}" --hostfile "${node_file_copy}" "${CMD}"
 
 echo "sleeping for ${sleeptime} s"
 sleep "${sleeptime}"s

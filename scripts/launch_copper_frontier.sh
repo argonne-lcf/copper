@@ -33,6 +33,9 @@ DISCOVERY_HELPER=${COPPER_ROOT}/build/list_cxi_hsn_thallium
 SCALE_CHECK=${COPPER_ROOT}/scripts/copper-scale-check
 [ -x "${SCALE_CHECK}" ] || SCALE_CHECK=$(cd "$(dirname "$0")" && pwd)/copper-scale-check
 CU_FUSE_MNT_VIEWDIR=/tmp/${USER}/copper
+# Raise clush fanout (site defaults are often 64) so each clush phase is not ceil(N/64) serial batches.
+clush_fanout=${COPPER_CLUSH_FANOUT:-256}
+export COPPER_CLUSH_FANOUT=${clush_fanout}
 facility_address_book=${COPPER_ROOT}/build/olcf_frontier_copper_addressbook.txt
 address_book_source="facility"
 log_level=0
@@ -262,8 +265,8 @@ quoted_mount=$(shell_quote "${CU_FUSE_MNT_VIEWDIR}")
 runtime_environment=$(serialize_runtime_environment)
 remote_env="env${runtime_environment}"
 # An absent pre-existing mount is normal, but directory reset failures are not.
-clush --hostfile "${node_file_copy}" "${remote_env} fusermount3 -u ${quoted_mount}" >/dev/null 2>&1 || true
-if ! clush --hostfile "${node_file_copy}" "${remote_env} rm -rf ${quoted_mount} && ${remote_env} mkdir -p ${quoted_mount}" >/dev/null 2>&1; then
+clush -f "${clush_fanout}" --hostfile "${node_file_copy}" "${remote_env} fusermount3 -u ${quoted_mount}" >/dev/null 2>&1 || true
+if ! clush -f "${clush_fanout}" --hostfile "${node_file_copy}" "${remote_env} rm -rf ${quoted_mount} && ${remote_env} mkdir -p ${quoted_mount}" >/dev/null 2>&1; then
   echo "remote mount directory preparation failed: ${CU_FUSE_MNT_VIEWDIR}"
   exit 1
 fi

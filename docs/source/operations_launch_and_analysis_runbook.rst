@@ -147,6 +147,8 @@ Aurora notes:
 - ``-l 4`` is the recommended setting when startup timing matters
 - ``-T auto`` selects enough trees to keep each overlay segment at or below 128 nodes (``ceil(nodes / 128)``); explicit ``-T`` remains supported and preflight reports segment size and depth
 - ``-s`` is only a backward-compatible minimum delay. Readiness is a bounded barrier controlled by ``-R <timeout>`` and ``-B <backoff>``
+- every launcher ``clush`` phase and the readiness probe sweep run with fanout ``COPPER_CLUSH_FANOUT`` (default 256; Aurora's site ``clush.conf`` default of 64 otherwise serializes each phase into ``ceil(nodes / 64)`` batches). ``copper-scale-check --fanout`` overrides it for the readiness sweep
+- readiness telemetry lists each log directory once per attempt and caches per-host registration times, instead of one glob per host per attempt
 - readiness requires every node's mount, a live ``rpc_is_ready`` response from its provider, and optionally ``-p <exact-path>`` readability. Registration log lines are telemetry only and are accepted for timing only when newer than this launch
 - ``startup-summary.json`` is atomically published in the job log root. It records source/binary provenance when available, address-book mode and SHA-256, failed hosts, and provider-registration quantiles
 - ``copper-scale-check`` can run the same cluster check independently and writes an exact per-node JSON manifest. Optional ``--profile-glob`` detects partial profile output
@@ -218,6 +220,9 @@ Frontier:
    stop_copper_frontier.sh -d "${LOGDIR}" -v "${MY_COPPER_MOUNT}"
 
 Important shutdown note:
+
+- ``stop_copper_aurora.sh`` / ``stop_copper_frontier.sh`` stop manifest hosts concurrently,
+  ``COPPER_STOP_PARALLELISM`` hosts at a time (default 256), with one validated receipt per host
 
 - run the matching ``stop_copper_aurora.sh`` or ``stop_copper_frontier.sh``
   before attempting ``aggregate_profiling.py`` or

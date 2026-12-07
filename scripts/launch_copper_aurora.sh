@@ -33,6 +33,9 @@ DISCOVERY_HELPER=${COPPER_ROOT}/build/list_cxi_hsn_thallium
 SCALE_CHECK=${COPPER_ROOT}/scripts/copper-scale-check
 [ -x "${SCALE_CHECK}" ] || SCALE_CHECK=$(cd "$(dirname "$0")" && pwd)/copper-scale-check
 CU_FUSE_MNT_VIEWDIR=/tmp/${USER}/copper
+# Aurora clush.conf caps fanout at 64; each clush phase then runs ceil(N/64) serial batches.
+clush_fanout=${COPPER_CLUSH_FANOUT:-256}
+export COPPER_CLUSH_FANOUT=${clush_fanout}
 facility_address_book=${COPPER_ROOT}/build/alcf_aurora_copper_addressbook.txt
 address_book_source="facility"
 log_level=0
@@ -275,8 +278,8 @@ quoted_mount=$(shell_quote "${CU_FUSE_MNT_VIEWDIR}")
 runtime_environment=$(serialize_runtime_environment)
 remote_env="env${runtime_environment}"
 # An absent pre-existing mount is normal, but directory reset failures are not.
-clush --hostfile "${node_file_copy}" "${remote_env} fusermount3 -u ${quoted_mount}" >/dev/null 2>&1 || true
-if ! clush --hostfile "${node_file_copy}" "${remote_env} rm -rf ${quoted_mount} && ${remote_env} mkdir -p ${quoted_mount}" >/dev/null 2>&1; then
+clush -f "${clush_fanout}" --hostfile "${node_file_copy}" "${remote_env} fusermount3 -u ${quoted_mount}" >/dev/null 2>&1 || true
+if ! clush -f "${clush_fanout}" --hostfile "${node_file_copy}" "${remote_env} rm -rf ${quoted_mount} && ${remote_env} mkdir -p ${quoted_mount}" >/dev/null 2>&1; then
   echo "remote mount directory preparation failed: ${CU_FUSE_MNT_VIEWDIR}"
   exit 1
 fi
@@ -361,11 +364,11 @@ cleanup_failed_launch() {
   cleanup_script+='if grep -qsF " $mnt " /proc/self/mounts || [ -n "$(match)" ]; then echo COPPER_CLEANUP_INCOMPLETE; else echo COPPER_CLEANUP_OK; fi'
   printf -v cleanup_cmd '%s bash -c %q bash %q' "${remote_env}" "${cleanup_script}" "${CU_FUSE_MNT_VIEWDIR}"
   echo "cleaning up failed launch on all nodes (stop daemons, detach ${CU_FUSE_MNT_VIEWDIR})"
-  clush --hostfile "${node_file_copy}" "${cleanup_cmd}" 2>&1 | tee "${logs_dir}/failed-launch-cleanup.txt" || true
+  clush -f "${clush_fanout}" --hostfile "${node_file_copy}" "${cleanup_cmd}" 2>&1 | tee "${logs_dir}/failed-launch-cleanup.txt" || true
 }
 
 launch_epoch=$(date +%s)
-if ! clush --hostfile "${node_file_copy}" "${CMD}"; then
+if ! clush -f "${clush_fanout}" --hostfile "${node_file_copy}" "${CMD}"; then
   echo "Copper rank startup failed"
   cleanup_failed_launch
   exit 1

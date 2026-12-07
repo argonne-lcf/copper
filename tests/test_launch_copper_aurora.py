@@ -269,6 +269,13 @@ touch {self._q(self.mount_marker)} {self._q(self.recovery_ran)}
         self.assertIn("recovery disabled", result.stdout)
         self.assertFalse(self.recovery_ran.exists())
 
+    def test_every_launcher_clush_call_uses_raised_fanout(self):
+        result = self.run_launcher()
+        self.assertEqual(result.returncode, 0, result.stdout)
+        calls = [l for l in self.clush_log.read_text().splitlines() if "--hostfile" in l]
+        self.assertTrue(calls)
+        self.assertTrue(all(l.startswith("-f 256 --hostfile") for l in calls), calls)
+
     def test_category_and_timeout_options_reach_cu_fuse(self):
         result = self.run_launcher("-L", "5", "-O", "1", "-X", "9000", "-Y", "8000")
         self.assertEqual(result.returncode, 0, result.stdout)
