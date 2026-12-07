@@ -30,6 +30,7 @@ class AuroraLauncherTest(unittest.TestCase):
         self.recovery_ran = self.work / "recovery-ran"
         self.recovery_hosts = self.work / "recovery-hosts"
         self.nodefile = self.work / "nodes"
+        self.unhealthy = self.work / "unhealthy-hosts"
         self.nodefile.write_text("node-a\nnode-b\n")
         (self.build / "alcf_aurora_copper_addressbook.txt").write_text(
             "node-a cxi://node-a\nnode-b cxi://node-b\n"
@@ -40,6 +41,13 @@ class AuroraLauncherTest(unittest.TestCase):
 set -u
 printf '%s\\n' "$*" >> {self._q(self.clush_log)}
 remote=${{@: -1}}
+if [[ "$remote" == *COPPER_HEALTH_* ]]; then
+  while read -r host; do
+    grep -qxF "$host" {self._q(self.unhealthy)} 2>/dev/null && continue
+    printf '%s: COPPER_HEALTH_OK\\n' "$host"
+  done < "$4"
+  exit 0
+fi
 if [[ "$remote" == *COPPER_%s* ]]; then
   if [[ -e {self._q(self.malformed_probe)} ]]; then
     printf 'node-a: COPPER_BROKEN mount=ok\\n'
@@ -52,7 +60,7 @@ if [[ "$remote" == *COPPER_%s* ]]; then
     else
       rc=1; printf '%s: %s\\n' "$host" "$(cat /tmp/copper-probe.$$)"
     fi
-  done < {self._q(self.nodefile)}
+  done < "$4"
   rm -f /tmp/copper-probe.$$
   exit "$rc"
 fi
@@ -103,9 +111,11 @@ fi
 mkdir -p {self._q(self.launch_logs)}
 printf 'provider registration completed after 100 us\n' > {self._q(self.launch_logs / 'node-a-output.log')}
 printf 'provider registration completed after 300 us\n' > {self._q(self.launch_logs / 'node-b-output.log')}
-python3 - <<'RECORDS'
-import json, os, pathlib
-for host in ('node-a', 'node-b'):
+python3 - "$@" <<'RECORDS'
+import json, os, pathlib, sys
+nf = sys.argv[sys.argv.index('-nf') + 1] if '-nf' in sys.argv else None
+hosts = pathlib.Path(nf).read_text().split() if nf else ['node-a', 'node-b']
+for host in hosts:
     record = dict(schema_version=1, host=host, job_id=os.environ['COPPER_JOB_ID'],
                   run_id=os.environ['COPPER_RUN_ID'], daemon_generation=os.environ['COPPER_DAEMON_GENERATION'],
                   pid=os.getpid(), uid=os.getuid(), user='tester', starttime=123,
@@ -176,7 +186,7 @@ RECORDS
 
     def test_missing_daemon_record_fails_closed_after_ready_probe(self):
         daemon = self.build / 'cu_fuse'
-        daemon.write_text(daemon.read_text().replace("for host in ('node-a', 'node-b'):", "for host in ('node-a',):"))
+        daemon.write_text(daemon.read_text().replace("for host in hosts:", "for host in hosts[:1]:"))
         result = self.run_launcher()
         self.assertNotEqual(result.returncode, 0, result.stdout)
         self.assertIn('daemon identity collection failed', result.stdout)
@@ -311,6 +321,48 @@ touch {self._q(self.mount_marker)} {self._q(self.recovery_ran)}
         self.assertIn("cleaning up failed launch", result.stdout)
         self.assertIn("COPPER_CLEANUP_OK", result.stdout)
 
+
+    def test_unhealthy_node_is_reported_and_excluded_from_tree(self):
+        self.nodefile.write_text("node-a\nnode-b\nnode-c\n")
+        (self.build / "alcf_aurora_copper_addressbook.txt").write_text(
+            "node-a cxi://node-a\nnode-b cxi://node-b\nnode-c cxi://node-c\n")
+        self.unhealthy.write_text("node-b\n")
+        result = self.run_launcher()
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertIn("NODE_FAILURE at start: 1 of 3 allocated node(s)", result.stdout)
+        identity = json.loads((self.work / "logs" / "123" / "daemon-identity.json").read_text())
+        self.assertEqual(identity["expected_hosts"], ["node-a", "node-c"])
+        self.assertIn("excluded from the tree: node-b", result.stdout)
+        self.assertIn("starting Copper on 2 of 3 allocated node(s)", result.stdout)
+        logs = self.work / "logs" / "123" / "logs"
+        self.assertEqual((logs / "node_file.txt").read_text().split(), ["node-a", "node-c"])
+        self.assertEqual((logs / "excluded-unhealthy-hosts.txt").read_text().split(), ["node-b"])
+        book = (logs / "copper_address_book.txt").read_text()
+        self.assertNotIn("node-b", book)
+        self.assertEqual(book.split()[::2], ["node-a", "node-c"])
+        launch = [l for l in self.clush_log.read_text().splitlines() if " -tpath / -vpath " in l]
+        self.assertTrue(launch, launch)
+        self._assert_launch_targets(launch[0], ["node-a", "node-c"])
+        self.assertIn("-health_check_interval_s 120", launch[0])
+
+    def _assert_launch_targets(self, line, hosts):
+        # Aurora: clush targets the filtered hostfile (contents checked above).
+        self.assertIn("--hostfile", line)
+        self.assertIn("node_file.txt", line)
+
+    def test_no_healthy_nodes_fails_before_launch(self):
+        self.unhealthy.write_text("node-a\nnode-b\n")
+        result = self.run_launcher()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("only 0 healthy node(s)", result.stdout)
+        self.assertNotIn(" -tpath / -vpath ", self.clush_log.read_text())
+
+    def test_prefilter_can_be_disabled_and_interval_tuned(self):
+        self.unhealthy.write_text("node-b\n")
+        result = self.run_launcher("-U", "0", "-C", "30")
+        self.assertNotIn("NODE_FAILURE at start", result.stdout)
+        self.assertNotIn("COPPER_HEALTH_", self.clush_log.read_text())
+        self.assertIn("-health_check_interval_s 30", self.clush_log.read_text())
 
 if __name__ == "__main__":
     unittest.main()

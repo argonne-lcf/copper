@@ -1,4 +1,5 @@
 import pathlib
+import re
 import unittest
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -63,7 +64,19 @@ class ProductionProfilerWiringTest(unittest.TestCase):
         start = provider.index("void ServerLocalCacheProvider::rpcRead(")
         end = provider.index("void ServerLocalCacheProvider::rpcReaddir(", start)
         read = provider[start:end]
-        self.assertGreaterEqual(read.count("std::make_pair(-EIO"), 4)
+        # Parent-forward fault paths (timeout, transport error, dead
+        # ancestors) live in forward_with_failover(); every failure it returns
+        # goes through make_failure() with a negative errno.
+        self.assertIn("forward_with_failover<read_return_type>", read)
+        self.assertIn("read_return_type(status, std::vector<std::byte>{})", read)
+        self.assertGreaterEqual(read.count("-EIO"), 2)
+        helper = provider[provider.index("std::optional<Reply> forward_with_failover("):
+                          provider.index("std::string ServerLocalCacheProvider::host_of(")]
+        failures = re.findall(r"make_failure\(([^)]*)\)", helper)
+        self.assertGreaterEqual(len(failures), 4)
+        for status in failures:
+            self.assertTrue(status.startswith("-E"), status)
+        self.assertNotIn("make_failure(0", helper)
         self.assertIn("if(!cached && CopperError::is_success(read_response.first))", read)
         self.assertNotIn("-Constants::", read)
 

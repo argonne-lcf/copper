@@ -5,9 +5,11 @@
 #include "../metric/profiling.h"
 #include "../startup/startup_tools.h"
 #include "../startup/daemon_identity.h"
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <filesystem>
+#include <fstream>
 #include <thread>
 #include <condition_variable>
 #include <cerrno>
@@ -82,6 +84,91 @@ void start_profile_snapshot_thread() {
                                               [] { return g_profile_snapshot_thread_stop.load(); })) {
             lock.unlock();
             Util::log_profiling_metrics(Constants::output_filename_path, "runtime-snapshot");
+            lock.lock();
+        }
+    });
+}
+
+// Node-failure handling: every -health_check_interval_s (default 120 s) probe
+// each ancestor; -health_fail_threshold consecutive misses report the node
+// failure and rebuild the local tree. The same thread drains failure reports
+// (recorded by handlers, which never write files) into
+// ${log_output_dir}/logs/membership/reports/<host>-<pid>.jsonl for the
+// supervisor and the shutdown report.
+std::thread g_health_thread;
+std::mutex g_health_mutex;
+std::condition_variable g_health_cv;
+
+std::string json_escape(const std::string& in) {
+    std::string out;
+    for(const char c : in) {
+        if(c == '"' || c == '\\') out += '\\', out += c;
+        else if(static_cast<unsigned char>(c) < 0x20) out += ' ';
+        else out += c;
+    }
+    return out;
+}
+
+void drain_failure_reports() {
+    std::vector<ServerLocalCacheProvider::FailureReport> reports;
+    {
+        std::lock_guard<std::mutex> g(ServerLocalCacheProvider::failure_reports_mtx);
+        reports.swap(ServerLocalCacheProvider::failure_reports);
+    }
+    if(reports.empty()) return;
+    try {
+        const auto dir = std::filesystem::path(Constants::logs_dir()) / "membership" / "reports";
+        std::filesystem::create_directories(dir);
+        std::ofstream out(dir / (Constants::my_hostname + "-" + Constants::pid + ".jsonl"), std::ios::app);
+        const auto wall = std::chrono::duration_cast<std::chrono::seconds>(
+                              std::chrono::system_clock::now().time_since_epoch()).count();
+        for(const auto& r : reports) {
+            out << "{\"reporter\":\"" << json_escape(Constants::my_hostname) << "\",\"failed_host\":\""
+                << json_escape(ServerLocalCacheProvider::host_of(r.failed_addr)) << "\",\"failed_addr\":\""
+                << json_escape(r.failed_addr) << "\",\"detected_by\":\"" << r.detected_by << "\",\"reason\":\""
+                << json_escape(r.reason) << "\",\"generation\":" << r.generation << ",\"new_parent\":\""
+                << json_escape(r.new_parent.empty() ? std::string() : ServerLocalCacheProvider::host_of(r.new_parent))
+                << "\",\"written_at\":" << wall << "}\n";
+        }
+        out.flush();
+        if(!out) throw std::runtime_error("write failed");
+    } catch(const std::exception& e) {
+        LOG(ERROR) << "could not write node failure report: " << e.what() << std::endl;
+    }
+}
+
+void stop_health_thread() {
+    {
+        std::lock_guard<std::mutex> g(g_health_mutex);
+        ServerLocalCacheProvider::health_stop.store(true);
+    }
+    g_health_cv.notify_all();
+    if(g_health_thread.joinable()) g_health_thread.join();
+    drain_failure_reports();
+}
+
+void start_health_thread(const tl::engine& engine) {
+    if(!Constants::tree_rebuild) return;
+    ServerLocalCacheProvider::health_stop.store(false);
+    g_health_thread = std::thread([&engine] {
+        auto next_check = std::chrono::steady_clock::now() + std::chrono::seconds(Constants::health_check_interval_s);
+        std::unique_lock<std::mutex> lock(g_health_mutex);
+        while(!ServerLocalCacheProvider::health_stop.load()) {
+            // Wake every second to publish reports promptly.
+            g_health_cv.wait_for(lock, std::chrono::seconds(1),
+                                 [] { return ServerLocalCacheProvider::health_stop.load(); });
+            if(ServerLocalCacheProvider::health_stop.load()) break;
+            lock.unlock();
+            drain_failure_reports();
+            if(Constants::health_check_interval_s > 0 && std::chrono::steady_clock::now() >= next_check) {
+                try {
+                    ServerLocalCacheProvider::health_check_ancestors(engine);
+                } catch(const std::exception& e) {
+                    LOG(ERROR) << "health check sweep failed: " << e.what() << std::endl;
+                }
+                drain_failure_reports();
+                next_check = std::chrono::steady_clock::now() + std::chrono::seconds(Constants::health_check_interval_s);
+            }
             lock.lock();
         }
     });
@@ -602,13 +689,23 @@ static bool start_thallium_engine() {
         ServerLocalCacheProvider::rpc_readdir = server_engine->define("rpc_readdir");
         ServerLocalCacheProvider::rpc_is_ready = server_engine->define("rpc_is_ready");
         startup_phase("rpc_definition", CopperStartup::PhaseState::complete);
+        ServerLocalCacheProvider::rpc_membership_update = server_engine->define("rpc_membership_update");
+        // Swappable tree view: identical to the startup tree until a node fails
+        // (tests/test_tree_view.cpp proves the equivalence).
+        ServerLocalCacheProvider::tree_state.init(ServerLocalCacheProvider::node_address_data, my_addr, Constants::trees);
+        LOG(INFO) << "tree view: " << ServerLocalCacheProvider::describe(*ServerLocalCacheProvider::tree_state.current())
+                  << " tree_rebuild=" << Constants::tree_rebuild << " health_check_interval_s="
+                  << Constants::health_check_interval_s << std::endl;
         if(Node::parent_addr.has_value()) {
             // Resolve the parent once, here, under the startup watchdog (the
-            // only place an untimed tl::engine::lookup is acceptable): RPC
-            // handlers reuse this endpoint instead of resolving per request.
+            // only place an untimed tl::engine::lookup is acceptable for the
+            // startup parent). Parents chosen by a rebuilt view are resolved
+            // on first use (address resolution only, no message).
             startup_phase("parent_endpoint_resolution", CopperStartup::PhaseState::begin, Node::parent_addr.value());
             try {
-                ServerLocalCacheProvider::parent_endpoint.reset(
+                ServerLocalCacheProvider::startup_parent_addr = Node::parent_addr.value();
+                ServerLocalCacheProvider::peer_endpoints.insert(
+                    Node::parent_addr.value(),
                     std::make_unique<tl::endpoint>(server_engine->lookup(Node::parent_addr.value())));
             } catch(const std::exception& e) {
                 startup_phase("parent_endpoint_resolution", CopperStartup::PhaseState::failed, e.what());
@@ -693,6 +790,7 @@ static void* cu_fuse_init(struct fuse_conn_info* conn, struct fuse_config* cfg) 
     startup_phase("mount_ready", CopperStartup::PhaseState::complete,
                   "FUSE init completed; returning engine private data");
     start_profile_snapshot_thread();
+    start_health_thread(*ServerLocalCacheProvider::my_engine);
 
     Metric::stop_operation(OperationFunction::init, start, 0);
     return ServerLocalCacheProvider::my_engine;
@@ -709,9 +807,10 @@ static void cu_fuse_destroy(void* private_data) {
     // Review r4 finding 2: stop new parent uses, wait for running handlers
     // (bounded by their own readiness deadline + slack), then free. On timeout
     // the endpoint is leaked rather than freed under a running handler.
-    if(!ServerLocalCacheProvider::parent_endpoint.close(
-           std::chrono::milliseconds(Constants::parent_ready_timeout_ms + 5000))) {
-        LOG(WARNING) << "parent endpoint still in use at shutdown; leaked instead of freed" << std::endl;
+    stop_health_thread();
+    if(!ServerLocalCacheProvider::peer_endpoints.close(std::chrono::milliseconds(
+           std::max(Constants::parent_ready_timeout_ms, 2 * Constants::health_probe_timeout_ms) + 5000))) {
+        LOG(WARNING) << "peer endpoints still in use at shutdown; leaked instead of freed" << std::endl;
     }
     engine->finalize();
 

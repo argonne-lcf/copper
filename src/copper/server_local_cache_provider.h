@@ -23,6 +23,8 @@
 #include <sys/stat.h>
 #include <thallium.hpp>
 #include "leased_ptr.h"
+#include "endpoint_cache.h"
+#include "tree_state.h"
 #include "../cache/abt_sync.h"
 #include "../cache/parent_readiness.h"
 #include <thallium/serialization/stl/pair.hpp>
@@ -97,7 +99,35 @@ class ServerLocalCacheProvider : public tl::provider<ServerLocalCacheProvider> {
     // Parent endpoint resolved once at startup. Handlers borrow it through a
     // counted lease; cu_fuse_destroy closes it (bounded wait, never frees under
     // a running handler). Review r4 finding 2.
-    static inline LeasedPtr<tl::endpoint> parent_endpoint;
+    // Endpoints of tree peers (startup parent pre-resolved; parents chosen by a
+    // rebuilt view are resolved on first use). Closed in cu_fuse_destroy.
+    static inline EndpointCache<tl::endpoint> peer_endpoints;
+    // Address of the parent chosen at startup: only it goes through the
+    // startup readiness gate (parent_provider_ready_gate).
+    static inline std::string startup_parent_addr;
+    // Swappable overlay tree (rebuilt on node failure / membership epochs).
+    static inline CopperTree::TreeState tree_state;
+    static inline tl::remote_procedure rpc_membership_update;
+    // Failures detected by this daemon, drained by the health thread into
+    // ${logs_dir}/membership/reports/ (handlers never write files).
+    struct FailureReport {
+        std::string failed_addr;
+        std::string reason;
+        std::string detected_by;  // "forward" | "health_check"
+        long long detected_at_ms;
+        std::uint64_t generation;
+        std::string new_parent;   // "" when this node is now a root
+    };
+    static inline std::mutex failure_reports_mtx;
+    static inline std::vector<FailureReport> failure_reports;
+    static inline std::atomic<bool> health_stop{false};
+    static inline std::atomic<long> health_checks{0};
+    static inline std::mutex health_misses_mtx;
+    static inline std::unordered_map<std::string, int> health_misses;
+    // One sweep over the current ancestors (called from the health ULT).
+    static void health_check_ancestors(const tl::engine& engine);
+    static inline std::atomic<long> failovers{0};
+    static inline std::atomic<long> direct_storage_fallbacks{0};
     static inline std::atomic<long long> first_successful_parent_rpc_after_us{-1};
     // Short-lived exact-path ENOENT cache used to collapse repeated metadata
     // probes without treating whole parent directories as missing.
@@ -110,6 +140,7 @@ class ServerLocalCacheProvider : public tl::provider<ServerLocalCacheProvider> {
         define("rpc_readfile", &ServerLocalCacheProvider::rpcRead);
         define("rpc_readdir", &ServerLocalCacheProvider::rpcReaddir);
         define("rpc_is_ready", &ServerLocalCacheProvider::rpcIsReady);
+        define("rpc_membership_update", &ServerLocalCacheProvider::rpcMembershipUpdate);
 
         get_engine().push_finalize_callback([this]() { delete this; });
     }
@@ -127,6 +158,18 @@ class ServerLocalCacheProvider : public tl::provider<ServerLocalCacheProvider> {
     void rpcReaddir(const tl::request& req, bool dest, const std::string& path_string) const;
 
     void rpcIsReady(const tl::request& req) const;
+
+    // Supervisor push: (epoch, member addresses in original order). Replies
+    // (status, description): 0 applied, 1 stale epoch (no change), 2 this node
+    // is not a member, -EINVAL invalid list. epoch 0 = query only.
+    using membership_return_type = std::pair<int, std::string>;
+    void rpcMembershipUpdate(const tl::request& req, std::uint64_t epoch, const std::vector<std::string>& members) const;
+
+    // Marks `addr` dead in the local view, records a report and logs the node
+    // failure. Returns true if the view changed.
+    static bool report_node_failure(const std::string& addr, const std::string& reason, const char* detected_by);
+    static std::string host_of(const std::string& addr);
+    static std::string describe(const CopperTree::Snapshot& snap);
 
     ServerLocalCacheProvider(const ServerLocalCacheProvider&) = delete;
     ServerLocalCacheProvider(ServerLocalCacheProvider&&) = delete;

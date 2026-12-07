@@ -58,15 +58,19 @@ profile_top_n=0
 profile_paths_full=0
 profile_snapshot_interval_s=0
 sleeptime=10
+healthy_prefilter=1          # Q4: start with whichever allocated nodes are healthy
+health_check_interval_s=120  # Q5: daemon ancestor health checks (0 = off)
+health_probe_timeout_s=30
+min_healthy_nodes=1
 physcpubind="48,49,50,51" # Aurora service cores for copper 
 net_type="cxi://cxi0"     # Pin the NIC: bare "cxi" lets each daemon bind any of the 8 NICs, so its
                           # address need not match the cxi0 column of the address book
 
 usage() {
-  echo "Usage: $0 [-T trees|auto] [-s minimum_delay] [-R readiness_timeout] [-B readiness_backoff] [-p exact_probe_path] [-H recovery_hook -K attempts] [-L startup_log_level] [-O operation_log_level] [-X engine_timeout_ms] [-Y parent_timeout_ms] [-l 0-5] [-d log_dir] [-v mount]"
+  echo "Usage: $0 [-T trees|auto] [-s minimum_delay] [-R readiness_timeout] [-B readiness_backoff] [-p exact_probe_path] [-H recovery_hook -K attempts] [-L startup_log_level] [-O operation_log_level] [-X engine_timeout_ms] [-Y parent_timeout_ms] [-U 0|1 healthy-node prefilter, default 1] [-C health_check_interval_s, default 120, 0=off] [-W min_healthy_nodes] [-l 0-5] [-d log_dir] [-v mount]"
 }
 
-while getopts "hl:t:d:T:M:E:PN:AI:s:b:F:a:n:v:R:B:p:H:K:L:O:X:Y:" opt; do
+while getopts "hl:t:d:T:M:E:PN:AI:s:b:F:a:n:v:R:B:p:H:K:L:O:X:Y:U:C:W:" opt; do
   case ${opt} in
     l ) log_level=$OPTARG ;;
     t ) log_type=$OPTARG ;;
@@ -93,6 +97,9 @@ while getopts "hl:t:d:T:M:E:PN:AI:s:b:F:a:n:v:R:B:p:H:K:L:O:X:Y:" opt; do
     O ) operation_log_level=$OPTARG ;;
     X ) engine_startup_timeout_ms=$OPTARG ;;
     Y ) parent_ready_timeout_ms=$OPTARG ;;
+    U ) healthy_prefilter=$OPTARG ;;
+    C ) health_check_interval_s=$OPTARG ;;
+    W ) min_healthy_nodes=$OPTARG ;;
     h ) usage; exit 0 ;;
     \? ) usage; exit 2 ;;
   esac
@@ -160,7 +167,7 @@ END {
 }
 EOF
 
-  awk -f "${prepare_address_book_awk}" "${PBS_NODEFILE}" "${facility_address_book}" > "${prepared_address_book}"
+  awk -f "${prepare_address_book_awk}" "${node_file_copy}" "${facility_address_book}" > "${prepared_address_book}"
 }
 
 prepare_address_book_from_discovery() {
@@ -181,7 +188,7 @@ prepare_address_book_from_discovery() {
   fi
 
   local nnodes
-  nnodes=$(wc -l < "${PBS_NODEFILE}")
+  nnodes=$(wc -l < "${node_file_copy}")
   # Aurora ships only the PALS mpiexec launcher. A purged module environment
   # drops cray-pals from PATH, so fall back to the PALS install directly.
   local launcher
@@ -190,7 +197,7 @@ prepare_address_book_from_discovery() {
     echo "PALS mpiexec not found (load cray-pals); cannot run address-book discovery" >&2
     return 127
   fi
-  "${launcher}" -n "${nnodes}" -ppn 1 "${DISCOVERY_HELPER}" > "${prepared_address_book_full_output}" || return $?
+  "${launcher}" -n "${nnodes}" -ppn 1 --hostfile "${node_file_copy}" "${DISCOVERY_HELPER}" > "${prepared_address_book_full_output}" || return $?
 
   cat > "${select_discovered_address_book_awk}" <<'EOF'
 BEGIN {
@@ -258,6 +265,36 @@ if identity.exists() or identity.is_symlink():
 PRIVATE
 mkdir -p "${logs_dir}" "${tables_dir}/final" "${profiling_final_dir}" "${profiling_cluster_dir}" || exit 1
 cp "${PBS_NODEFILE}" "${node_file_copy}" || exit 1
+allocated_node_file=${logs_dir}/allocated_node_file.txt
+excluded_node_file=${logs_dir}/excluded-unhealthy-hosts.txt
+awk 'NF {h=$1; sub(/\..*$/, "", h); if (!seen[h]++) print h}' "${node_file_copy}" > "${allocated_node_file}" || exit 1
+: > "${excluded_node_file}"
+allocated_nodes=$(wc -l < "${allocated_node_file}")
+if ! [[ "${healthy_prefilter}" =~ ^[01]$ ]]; then echo "invalid -U value: ${healthy_prefilter}"; exit 2; fi
+if ! [[ "${health_check_interval_s}" =~ ^[0-9]+$ ]]; then echo "invalid -C value: ${health_check_interval_s}"; exit 2; fi
+if ! [[ "${min_healthy_nodes}" =~ ^[1-9][0-9]*$ ]]; then echo "invalid -W value: ${min_healthy_nodes}"; exit 2; fi
+if [ "${healthy_prefilter}" -eq 1 ]; then
+  # A node is healthy when it answers within the timeout, has /dev/fuse and can
+  # create the mount's parent directory. Unreachable or broken nodes are left
+  # out of the tree before the address book is built (they never get an
+  # address-book row, so no daemon routes through them).
+  health_cmd="mkdir -p $(shell_quote "$(dirname "${CU_FUSE_MNT_VIEWDIR}")") && test -c /dev/fuse && printf 'COPPER_HEALTH_%s\\n' OK"
+  health_out=${logs_dir}/node-health-prefilter.txt
+  clush -f "${clush_fanout}" --hostfile "${allocated_node_file}" -t "${health_probe_timeout_s}" -u "${health_probe_timeout_s}" "${health_cmd}" > "${health_out}" 2>&1 || true
+  : > "${node_file_copy}"
+  awk -F': ' 'NR==FNR { if ($2 ~ /^COPPER_HEALTH_OK[[:space:]]*$/) { h=$1; sub(/\..*$/, "", h); ok[h]=1 }; next }
+              { if ($1 in ok) print $1 > healthy; else print $1 > excluded }' \
+      healthy="${node_file_copy}" excluded="${excluded_node_file}" "${health_out}" "${allocated_node_file}"
+  healthy_nodes=$(wc -l < "${node_file_copy}")
+  if [ -s "${excluded_node_file}" ]; then
+    echo "NODE_FAILURE at start: $(wc -l < "${excluded_node_file}") of ${allocated_nodes} allocated node(s) failed the health check and are excluded from the tree: $(paste -sd, "${excluded_node_file}")"
+  fi
+  echo "healthy-node prefilter: starting Copper on ${healthy_nodes} of ${allocated_nodes} allocated node(s)"
+  if [ "${healthy_nodes}" -lt "${min_healthy_nodes}" ]; then
+    echo "only ${healthy_nodes} healthy node(s); need at least ${min_healthy_nodes} (-W)"
+    exit 1
+  fi
+fi
 export COPPER_DAEMON_IDENTITY_DIR
 COPPER_DAEMON_IDENTITY_DIR=$(mktemp -d "${log_dir}/daemon-records.XXXXXXXX") || exit 1
 chmod 700 "${COPPER_DAEMON_IDENTITY_DIR}" || exit 1
@@ -342,6 +379,7 @@ options=(
 [ -n "${operation_log_level}" ] && options+=("-operation_log_level" "${operation_log_level}")
 options+=("-engine_startup_timeout_ms" "${engine_startup_timeout_ms}")
 options+=("-parent_ready_timeout_ms" "${parent_ready_timeout_ms}")
+options+=("-health_check_interval_s" "${health_check_interval_s}")
 
 CMD="ulimit -c unlimited && ${remote_env}"
 append_remote_arg CMD "numactl"

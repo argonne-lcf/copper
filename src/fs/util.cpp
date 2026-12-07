@@ -108,6 +108,35 @@ std::vector<std::string> Util::process_args(const int argc, char* argv[]) {
             if(i + 1 >= original_string_args.size()) throw std::runtime_error("no argument after -storage_offload_threads");
             Constants::storage_offload_threads = CopperStartup::parse_positive_timeout_ms(argv[i + 1], "storage offload threads");
             i += 2;
+        } else if(original_string_args[i] == "-tree_rebuild" || original_string_args[i] == "-failover_direct_storage") {
+            const std::string flag = original_string_args[i];
+            if(i + 1 >= original_string_args.size()) throw std::runtime_error("no argument after " + flag);
+            const std::string value(argv[i + 1]);
+            if(value != "0" && value != "1") throw std::runtime_error(flag + " must be 0 or 1");
+            (flag == "-tree_rebuild" ? Constants::tree_rebuild : Constants::failover_direct_storage) = value == "1";
+            i += 2;
+        } else if(original_string_args[i] == "-forward_rpc_timeout_ms") {
+            if(i + 1 >= original_string_args.size()) throw std::runtime_error("no argument after -forward_rpc_timeout_ms");
+            Constants::forward_rpc_timeout_ms = CopperStartup::parse_positive_timeout_ms(argv[i + 1], "forward rpc");
+            i += 2;
+        } else if(original_string_args[i] == "-forward_stall_probe_ms") {
+            if(i + 1 >= original_string_args.size()) throw std::runtime_error("no argument after -forward_stall_probe_ms");
+            Constants::forward_stall_probe_ms = CopperStartup::parse_positive_timeout_ms(argv[i + 1], "forward stall probe");
+            i += 2;
+        } else if(original_string_args[i] == "-health_probe_timeout_ms") {
+            if(i + 1 >= original_string_args.size()) throw std::runtime_error("no argument after -health_probe_timeout_ms");
+            Constants::health_probe_timeout_ms = CopperStartup::parse_positive_timeout_ms(argv[i + 1], "health probe");
+            i += 2;
+        } else if(original_string_args[i] == "-health_check_interval_s") {
+            if(i + 1 >= original_string_args.size()) throw std::runtime_error("no argument after -health_check_interval_s");
+            const std::string value(argv[i + 1]);
+            Constants::health_check_interval_s =
+                value == "0" ? 0 : CopperStartup::parse_positive_timeout_ms(value, "health check interval");
+            i += 2;
+        } else if(original_string_args[i] == "-health_fail_threshold") {
+            if(i + 1 >= original_string_args.size()) throw std::runtime_error("no argument after -health_fail_threshold");
+            Constants::health_fail_threshold = CopperStartup::parse_positive_timeout_ms(argv[i + 1], "health fail threshold");
+            i += 2;
         } else if(original_string_args[i] == "-es") {
             if(i + 1 >= original_string_args.size()) {
                 LOG(FATAL) << Constants::usage << std::endl;

@@ -117,7 +117,7 @@ import test_launch_copper_aurora as aurora_tests
 class FrontierIdentityIntegration(aurora_tests.AuroraLauncherTest):
     def setUp(self):
         super().setUp()
-        self._write_executable(self.fakebin/'scontrol', '#!/bin/bash\nprintf "node-a\\nnode-b\\n"\n')
+        self._write_executable(self.fakebin/'scontrol', f'#!/bin/bash\ncat {self._q(self.nodefile)}\n')
         self._write_executable(self.fakebin/'srun', f'''#!/bin/bash
 printf '%s\\n' "$*" >> {self._q(self.clush_log)}
 [[ -e {self._q(self.fail_launch)} && "${{@: -1}}" == *cu_fuse* ]] && exit 42
@@ -134,6 +134,10 @@ exec "$@"
 
     def test_discovery_uses_pals_mpiexec_not_mpirun(self):
         self.skipTest('Aurora-specific discovery transport')
+
+    def _assert_launch_targets(self, line, hosts):
+        # Frontier: srun is pinned to exactly the healthy nodes.
+        self.assertIn("-N " + str(len(hosts)) + " --nodelist=" + ",".join(hosts), line)
 
     def run_launcher(self, *extra):
         env = os.environ.copy()

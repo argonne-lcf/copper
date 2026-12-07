@@ -181,6 +181,19 @@ if(BUILD_TESTING)
     target_include_directories(test_read_ent_file PRIVATE src "${FUSE3_INCLUDE_DIR}")
     target_link_libraries(test_read_ent_file PRIVATE Threads::Threads PkgConfig::MARGO PkgConfig::THALLIUM MPI::MPI_CXX ${FUSE3_LIB_FILE} ${CMAKE_DL_LIBS})
     add_test(NAME read_ent_file_short_reads COMMAND test_read_ent_file)
+    add_executable(test_tree_view tests/test_tree_view.cpp src/fs/util.cpp src/fs/cu_stat.cpp
+        src/metric/operations.cpp src/metric/cache_event.cpp src/metric/metrics.cpp src/metric/profiling.cpp
+        src/metric/profiler_core.cpp src/metric/ioctl_event.cpp src/cache/tree_cache_table.cpp
+        src/cache/data_cache_table.cpp src/cache/md_cache_table.cpp src/cache/path_status_cache.cpp
+        src/copper/node_tree.cpp)
+    target_include_directories(test_tree_view PRIVATE src "${FUSE3_INCLUDE_DIR}")
+    target_link_libraries(test_tree_view PRIVATE Threads::Threads PkgConfig::MARGO PkgConfig::THALLIUM MPI::MPI_CXX ${FUSE3_LIB_FILE} ${CMAKE_DL_LIBS})
+    add_test(NAME tree_view_rebuild_properties COMMAND test_tree_view)
+  add_executable(test_tree_state tests/test_tree_state.cpp)
+  target_include_directories(test_tree_state PRIVATE src)
+  target_link_libraries(test_tree_state PRIVATE Threads::Threads)
+  add_test(NAME tree_state COMMAND test_tree_state)
+    set_tests_properties(tree_view_rebuild_properties PROPERTIES TIMEOUT 600)
     add_executable(test_thallium_timed_probe tests/test_thallium_timed_probe.cpp)
     target_include_directories(test_thallium_timed_probe PRIVATE src)
     target_link_libraries(test_thallium_timed_probe PRIVATE PkgConfig::THALLIUM)

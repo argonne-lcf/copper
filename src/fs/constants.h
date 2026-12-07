@@ -37,6 +37,22 @@ class Constants {
     static inline int storage_call_timeout_ms{60000};
     static inline int storage_offload_threads{8};
     static inline int storage_offload_queue{4096};
+    // Node-failure handling (tree rebuild). On by default.
+    static inline bool tree_rebuild{true};
+    // Safety bound on one forwarded RPC (a live but slow parent is not failed
+    // over; see forward_stall_probe_ms).
+    static inline int forward_rpc_timeout_ms{300000};
+    // While a forward is outstanding, probe the parent's liveness this often;
+    // a failed probe marks the parent dead and the request fails over.
+    static inline int forward_stall_probe_ms{15000};
+    // Liveness probe (rpc_is_ready) timeout used by forwards and health checks.
+    static inline int health_probe_timeout_ms{5000};
+    // Periodic health check of every ancestor (0 = off). User default: 2 min.
+    static inline int health_check_interval_s{120};
+    static inline int health_fail_threshold{2};
+    // When no ancestor is left, read the underlying filesystem directly
+    // instead of returning EIO.
+    static inline bool failover_direct_storage{true};
 
     // clang-format off
     static inline std::string usage{"cu_fuse <FUSE_PARAMS> -tpath <ABS_TARGET_PATH> "
@@ -63,6 +79,13 @@ class Constants {
                                                             "-parent_ready_timeout_ms <positive ms> "
                                                             "-storage_call_timeout_ms <positive ms> "
                                                             "-storage_offload_threads <positive count> "
+                                                            "-tree_rebuild <0/1> (default 1) "
+                                                            "-forward_rpc_timeout_ms <positive ms> (default 300000) "
+                                                            "-forward_stall_probe_ms <positive ms> (default 15000) "
+                                                            "-health_probe_timeout_ms <positive ms> (default 5000) "
+                                                            "-health_check_interval_s <seconds, 0=off> (default 120) "
+                                                            "-health_fail_threshold <positive count> (default 2) "
+                                                            "-failover_direct_storage <0/1> (default 1) "
                                                             "-s <CU_FUSE_MNT_VIEWDIR>"};
     // clang-format on
 
