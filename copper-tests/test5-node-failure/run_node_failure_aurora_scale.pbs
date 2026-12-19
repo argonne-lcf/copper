@@ -1,0 +1,270 @@
+#!/bin/bash
+# shellcheck disable=SC2086  # host lists ($IV $RV $QUIET $II $RI $inc) are word-split on purpose
+#PBS -A datascience
+#PBS -q prod
+#PBS -l walltime=01:00:00
+#PBS -l filesystems=home:flare
+#PBS -j oe
+#PBS -N copper-nodefail
+#
+# Aurora scale node-failure / tree-rebuild test (branch feature/tree-rebuild-on-node-failure).
+# Submit: qsub -l select=512 -v COPPER_ROOT=...,TEST_DIR=... run_node_failure_aurora_scale.pbs
+#   (also PROBE_SRC=<torch install dir> in -v)
+#  0. Same launch flags as the PR #16 scale runs (9174991/9174992): -l 5 -L 5 -O 5, profiling,
+#     -T auto, facility address book, torch probe path. Health checks at the 120 s DEFAULT (no -C).
+#  1. Prefilter: a fake unreachable host is appended to the node list; launcher must report
+#     NODE_FAILURE at start and start Copper on the real nodes.
+#  1b. Startup drop (STARTUP_KILL=1, default): one interior daemon is SIGKILLed the moment it
+#     enters endpoint_resolution (the 9214016 failure, forced). The launcher must report it as
+#     NODE_FAILURE at startup, push the next membership epoch to every survivor, and proceed with N-D.
+#     Any other daemon that died, hung or never answered is dropped too (D >= 1), each with a reason;
+#     every survivor's final-epoch tree must equal the layout built from the N-D node list.
+#  2. Tree identity: every daemon's startup 'tree view:' ancestors == the pre-change NodeTree
+#     layout computed from the healthy node list (tree_expect.py).
+#  3. Interior parent kill (segment 0, index 1) + segment ROOT kill (top of the last tree):
+#     cold read on a child of each victim must return correct data.
+#  4. Health checks: one child of each victim (and its subtree) does no I/O; it must detect the
+#     dead parent on its own (detected_by=health_check) within 2 sweeps (+slack).
+#  5. Post-rebuild reads on every survivor; stop must succeed and list both victims as
+#     failed_before_stop; no daemon or mount left.
+set -u -o pipefail
+: "${COPPER_ROOT:?set COPPER_ROOT}" "${TEST_DIR:?set TEST_DIR}"
+HC=${HC:-120}; RTO=${RTO:-900}; TREES=${TREES:-auto}
+JOBID=${PBS_JOBID%%.*}
+NN=$(sort -u "$PBS_NODEFILE" | wc -l)
+RUN=$TEST_DIR/results/${NN}n-job-$JOBID; mkdir -p "$RUN"/{raw,checks}
+cp "$PBS_NODEFILE" "$RUN/nodefile.txt"
+sort -u "$PBS_NODEFILE" | sed 's/\..*//' > "$RUN/nodefile-short.txt"   # every allocated node (post-stop check covers dropped ones too)
+exec > >(tee "$RUN/run.log") 2>&1
+ts() { date -u +%H:%M:%S.%3N; }; now() { date +%s.%N; }
+say() { echo "$(ts) $*"; }
+CHECKS=$RUN/checks/checks.tsv; : > "$CHECKS"
+check() { local ok=FAIL; [[ $2 == 0 ]] && ok=PASS; printf '%s\t%s\t%s\n' "$ok" "$1" "${3:-}" | tee -a "$CHECKS"; }
+TIMES=$RUN/checks/timings.tsv; : > "$TIMES"
+mark() { printf '%s\t%s\n' "$1" "$(now)" | tee -a "$TIMES"; }
+mark job_start
+
+set +u; module load python cmake/3.31.11 argobots/1.2 >/dev/null 2>&1; set -u
+source "$COPPER_ROOT/../env.sh"
+export PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1
+export COPPER_RUN_ID=$JOBID-${NN}n
+say "NN=$NN COPPER_ROOT=$COPPER_ROOT HC=$HC RTO=$RTO TREES=$TREES python3=$(command -v python3) $(python3 --version 2>&1)"
+( cd "$COPPER_ROOT" && git log --oneline -1 ) | tee "$RUN/raw/commit.txt"
+md5sum "$COPPER_ROOT"/build/{cu_fuse,cu_fuse_probe,cu_fuse_shutdown,cu_fuse_membership} "$COPPER_ROOT"/build/{launch_copper_aurora.sh,stop_copper_aurora.sh} "$COPPER_ROOT"/scripts/{auxiliary_shutdown.py,copper-scale-check} | tee "$RUN/md5.txt"
+VIEW=/tmp/$USER/copper-nf
+TE=$COPPER_ROOT/copper-tests/test5-node-failure/tree_expect.py
+# PROBE_SRC: a directory on Lustre whose torch/__init__.py is the readiness probe path.
+: "${PROBE_SRC:?set PROBE_SRC to the torch install read through Copper (contains torch/__init__.py)}"
+SRC=$PROBE_SRC
+PROBE=$VIEW$SRC/torch/__init__.py
+data=$TEST_DIR/data; mkdir -p "$data"
+for i in $(seq 0 7); do [ -s "$data/f$i" ] || head -c 1048576 /dev/urandom > "$data/f$i"; done
+md5sum "$data"/f* > "$RUN/data.md5"
+want() { grep " $1\$" "$RUN/data.md5" | cut -d' ' -f1; }
+
+# ---- 1. launch (fake dead host appended)
+nodes_with_dead=$RUN/nodes_with_dead.txt
+{ cat "$PBS_NODEFILE"; echo x9999c9s9b9n9.hsn.cm.aurora.alcf.anl.gov; } > "$nodes_with_dead"
+LOG=$RUN/copper; JD=$LOG/$JOBID
+# ---- debug for daemons stuck in startup (seen at 512/1024: endpoint_resolution cxi://cxi0 never returns)
+source "$COPPER_ROOT/copper-tests/test5-node-failure/stuck_debug.sh"
+mkdir -p "$RUN/debug"
+export FI_LOG_LEVEL=${FI_LOG_LEVEL:-warn}   # forwarded to daemons by the launcher (FI_*); lands in each output.log
+say "debug: FI_LOG_LEVEL=$FI_LOG_LEVEL; pre-launch cxi census"
+cxi_census "$PBS_NODEFILE" "$RUN/debug/cxi-census-prelaunch.txt"
+say "debug: cxi census lines=$(wc -l < "$RUN/debug/cxi-census-prelaunch.txt") distinct=$(cut -d: -f2- "$RUN/debug/cxi-census-prelaunch.txt" | sed 's/load=.*//' | sort | uniq -c | sort -rn | head -4 | tr -s ' \n' ' ')"
+mark launch_start
+# snapshots happen while the launcher is still waiting, before its failure cleanup kills stuck daemons
+stuck_watch ${DEBUG_AT:-60 180 420 780} &
+WATCH=$!
+# ---- forced startup death (9214016 shape): SIGKILL one interior daemon right after it
+# enters endpoint_resolution. Its mount stays behind; the launcher must drop it and proceed.
+SV=""; SVK=""
+if [[ ${STARTUP_KILL:-1} == 1 ]]; then
+  read -r SV SVK < <(python3 "$TE" startup-victim "$PBS_NODEFILE" "$TREES")
+  say "startup victim=$SV (interior, $SVK descendants): SIGKILL at endpoint_resolution"
+  ( for i in $(seq 1 1200); do
+      f=$(ls "$JD"/logs/"$SV"-*-startup.jsonl 2>/dev/null | head -1)
+      if [[ -n $f ]] && grep -q '"phase":"endpoint_resolution"' "$f"; then
+        clush -w "$SV" "pkill -KILL -u \$(id -u) -x cu_fuse; sleep 1; echo procs=\$(pgrep -u \$(id -u) -x cu_fuse | wc -l) mount=\$(grep -c ' $VIEW ' /proc/self/mountinfo)"
+        say "startup victim $SV killed after: $(tail -1 "$f" | cut -c1-160)"; exit 0
+      fi; sleep 0.25
+    done; say "startup victim $SV: endpoint_resolution never seen" ) > "$RUN/raw/startup-kill.txt" 2>&1 &
+  SKILL=$!
+fi
+PBS_NODEFILE=$nodes_with_dead "$COPPER_ROOT/build/launch_copper_aurora.sh" -l 5 -L 5 -O 5 -t file -d "$LOG" -P -A -I 5 \
+   -s 5 -R "$RTO" -B 2 -X 300000 -Y 300000 -M 1073741824 -T "$TREES" -a facility -p "$PROBE" -v "$VIEW" 2>&1 \
+ | python3 -u -c 'import sys,time
+for l in sys.stdin: sys.stdout.write("%.3f %s"%(time.time(),l))' > "$RUN/raw/launch.out"
+rc=$?; mark launch_end
+[[ -n $SV ]] && { kill $SKILL 2>/dev/null; wait $SKILL 2>/dev/null; cat "$RUN/raw/startup-kill.txt"; }
+kill $WATCH 2>/dev/null; pkill -P $WATCH 2>/dev/null; wait $WATCH 2>/dev/null
+# hosts where the launcher's own failure cleanup could not stop the daemon / detach the mount
+inc=$(grep -h COPPER_CLEANUP_INCOMPLETE "$JD"/logs/failed-launch-cleanup.txt 2>/dev/null | cut -d: -f1 | sort -u)
+[ -n "$inc" ] && collect_hosts cleanup-incomplete $inc
+grep -E "NODE_FAILURE at start|healthy-node prefilter|preflight|sleeping for|readiness attempt=|daemon gone|NODE_FAILURE at startup|membership epoch|proceeding with" "$RUN/raw/launch.out" | grep -v "readiness attempt=[0-9]*[02-9] " | head -14 | cut -c1-300
+python3 - "$RUN" <<'PY' | tee "$RUN/checks/readiness.txt"
+import sys,re
+run=sys.argv[1]; t={k:float(v) for k,v in (l.split('\t') for l in open(run+'/checks/timings.tsv').read().split('\n') if l)}
+L=[l.split(' ',1) for l in open(run+'/raw/launch.out') if ' ' in l]
+first=lambda p: next((float(a) for a,l in L if re.search(p,l)),None)
+slp=first(r'^sleeping for'); att=[(float(a),l.strip()) for a,l in L if l.startswith('readiness attempt=')]
+ready=next((a for a,l in att if re.search(r'ready=(\d+)/\1 ',l)),None)
+s=t['launch_start']
+print('daemons_started_s\t',slp and round(slp-s,3)); print('readiness_attempts\t',len(att))
+print('READY_s\t',ready and round(ready-s,3)); print('launch_total_s\t',round(t['launch_end']-s,3)); print('last_attempt\t',att and att[-1][1])
+PY
+pre=$(grep -c "NODE_FAILURE at start: 1 of $((NN+1)) allocated node(s) failed the health check and are excluded from the tree: x9999c9s9b9n9" "$RUN/raw/launch.out")
+started=$(grep -c "starting Copper on $NN of $((NN+1)) allocated" "$RUN/raw/launch.out")
+check prefilter_reports_fake_host $(( pre == 1 && started == 1 ? 0 : 1 )) "NODE_FAILURE_at_start=$pre started_on_${NN}_of_$((NN+1))=$started"
+check launch "$rc" "READY_s=$(grep READY_s "$RUN/checks/readiness.txt" | cut -f2) $(tail -1 "$RUN/raw/launch.out" | cut -c1-150)"
+if [[ $rc != 0 ]]; then
+  grep -h -m1 -E "Fatal|FATAL|ERROR" "$JD"/logs/*-output.log 2>/dev/null | sed 's/^[^]]*\]//' | sort | uniq -c | sort -rn | head -5 | tee -a "$CHECKS"
+  say "ABORT: launch failed"; mark job_end; exit 1
+fi
+
+# ---- 1b. startup drop: the killed daemon AND any other daemon that died, hung or
+# never answered are dropped (any count D >= 1); survivors get the final epoch E.
+# Pass needs: the planned victim dropped, every drop has a classified reason
+# (nothing unexplained kept or dropped silently), NN-D survivors all accepted epoch E
+# and rebuilt exactly the expected tree.
+if [[ -n $SV ]]; then
+  DF=$JD/logs/dropped-at-startup-hosts.txt
+  D=$(sort -u "$DF" 2>/dev/null | grep -c .)
+  E=$(python3 -c "import json;print(json.load(open('$JD/startup-summary.json')).get('membership_epoch',0))" 2>/dev/null || echo 0)
+  vdrop=$(grep -cE "NODE_FAILURE (at startup|after rebuild|at membership).* $SV \[" "$RUN/raw/launch.out")
+  proc=$(grep -c "proceeding with $((NN-D)) of $NN launched node(s) after dropping $D at startup (membership epoch $E)" "$RUN/raw/launch.out")
+  check startup_drop_reports_victim $(( vdrop == 1 && proc == 1 && D >= 1 ? 0 : 1 )) "victim=$SV dropped=$D epoch=$E proceeding=$proc $(grep -h -o 'NODE_FAILURE at startup: .*' "$RUN/raw/launch.out" | cut -c1-200)"
+  # every dropped host carries a reason; extra (unplanned) drops are listed with it
+  python3 - "$RUN/raw/launch.out" "$DF" "$SV" "$JD/logs" <<'PY' | tee "$RUN/checks/dropped-hosts.txt"
+import re, sys, glob, os
+out, df, sv, logs = sys.argv[1:5]
+text = open(out, errors="replace").read()
+reasons = {}
+for line in re.findall(r"NODE_FAILURE (?:at startup|after rebuild[^:]*|at membership epoch \d+): .*?dropped from the tree: (.*)", text):
+    for h, why in re.findall(r"(\S+) \[([^\]]*)\]", line):
+        reasons[h] = why
+dropped = sorted(set(open(df).read().split())) if os.path.exists(df) else []
+bad = 0
+for h in dropped:
+    why = reasons.get(h)
+    fatal = [l.strip() for f in glob.glob(os.path.join(logs, h + "-*-fatal.log")) for l in open(f, errors="replace")]
+    tail = ""
+    for f in glob.glob(os.path.join(logs, h + "-*-startup.jsonl")):
+        ls = open(f, errors="replace").read().strip().splitlines()
+        tail = ls[-1][:160] if ls else ""
+    kind = "planned" if h == sv else "UNPLANNED"
+    print(f"dropped {h} {kind} reason=[{why}] fatal={fatal[-1] if fatal else '-'} last_startup_record={tail or '-'}")
+    if not why: bad += 1
+print(f"dropped_total={len(dropped)} unplanned={sum(1 for h in dropped if h != sv)} without_reason={bad}")
+sys.exit(1 if bad or not dropped else 0)
+PY
+  check every_drop_has_reason "${PIPESTATUS[0]}" "$(tail -1 "$RUN/checks/dropped-hosts.txt")"
+  # A real extra daemon failure is rare (0-2 per run so far); a mass drop means the
+  # readiness check itself is wrong (jobs 9232966/68/69 dropped the killed node's whole subtree).
+  UN=$(grep -c " UNPLANNED " "$RUN/checks/dropped-hosts.txt"); UMAX=$(( NN / 100 > 2 ? NN / 100 : 2 ))
+  check unplanned_drops_bounded $(( UN <= UMAX ? 0 : 1 )) "unplanned=$UN max=$UMAX"
+  ap=$(grep -c ': COPPER_MEMBERSHIP_OK ' "$JD/logs/membership-epoch$E.txt" 2>/dev/null)
+  check membership_final_epoch_pushed $(( E >= 1 && ap == NN - D ? 0 : 1 )) "epoch=$E applied=$ap/$((NN-D))"
+  cl=$(grep -c "$SV: COPPER_CLEANUP_OK" "$JD/logs/dropped-host-cleanup.txt" 2>/dev/null)
+  check startup_victim_cleaned $(( cl == 1 ? 0 : 1 )) "$(grep -h "$SV" "$JD/logs/dropped-host-cleanup.txt" 2>/dev/null | tr '\n' ' ' | cut -c1-160)"
+  t_drop=$(awk '/NODE_FAILURE at startup/{print $1; exit}' "$RUN/raw/launch.out")
+  say "startup drop decided $(echo "$t_drop - $(grep ^launch_start "$TIMES" | cut -f2)" | bc | cut -d. -f1) s after launch start (old behaviour: waited the full -R $RTO s)"
+  python3 "$TE" plan "$JD/logs/node_file.txt" "$TREES" "$RUN/plan-epoch$E.json" > /dev/null
+  python3 "$TE" check-epoch "$RUN/plan-epoch$E.json" "$JD/logs" "$E" | tee "$RUN/checks/epoch${E}_identity.txt"
+  check membership_final_epoch_tree_identity "${PIPESTATUS[0]}" "$(head -1 "$RUN/checks/epoch${E}_identity.txt")"
+fi
+
+# ---- 2. tree identity vs pre-change layout (startup view: every launched daemon, minus the startup victim)
+INITIAL_NF=$JD/logs/node_file.txt; [[ -s $JD/logs/node_file-initial.txt ]] && INITIAL_NF=$JD/logs/node_file-initial.txt
+python3 "$TE" plan "$INITIAL_NF" "$TREES" "$RUN/plan-startup.json" > /dev/null
+python3 "$TE" check "$RUN/plan-startup.json" "$JD/logs" "$JD/logs/dropped-at-startup-hosts.txt" | tee "$RUN/checks/tree_identity.txt"; check tree_identity_no_failure "${PIPESTATUS[0]}" "$(head -1 "$RUN/checks/tree_identity.txt")"
+# kill victims, readers and quiet nodes come from the CURRENT tree (survivors; epoch 1 after a startup drop)
+python3 "$TE" plan "$JD/logs/node_file.txt" "$TREES" "$RUN/plan.json" | tee "$RUN/checks/plan.txt"
+mapfile -t HOSTS < <(python3 -c "import json;print('\n'.join(json.load(open('$RUN/plan.json'))['hosts']))")
+NS=${#HOSTS[@]}   # live members: NN minus every host dropped at startup
+pv() { python3 -c "import json,sys;r=json.load(open('$RUN/plan.json'))['victims'];print(*[ (v if f=='name' else (' '.join(r[v][f]) if isinstance(r[v][f],list) else (r[v][f] or ''))) for v in r if r[v]['kind']==sys.argv[1] for f in [sys.argv[2]]])" "$@"; }
+IV=$(pv interior name); RV=$(pv root name)
+IR=$(pv interior reader); II=$(pv interior idle); RR=$(pv root reader); RI=$(pv root idle)
+# idle nodes and their whole subtrees do no I/O until the health-check window has passed
+QUIET=$(python3 -c "
+import json; p=json.load(open('$RUN/plan.json')); lay=p['layout']; q=set()
+for v,r in p['victims'].items():
+    i=r['idle']
+    if i: q.add(i); q.update(h for h,d in lay.items() if i in d['ancestors'])
+print(' '.join(sorted(q)))")
+say "interior victim=$IV reader=$IR idle=$II | root victim=$RV reader=$RR idle=$RI | quiet nodes=$(wc -w <<<"$QUIET")"
+HF=$RUN/hosts.txt; printf '%s\n' "${HOSTS[@]}" > "$HF"
+
+# parallel md5 through the Copper view; prints "host md5"
+rd_all() { # hostfile file out
+  clush -f 256 --hostfile "$1" -t 600 -u 600 "md5sum $VIEW$2 | cut -d' ' -f1" 2>&1 | sed 's/: / /' > "$3"; }
+score() { # out file expected_count label
+  local w; w=$(want "$2"); local ok; ok=$(awk -v w="$w" '$2==w' "$1" | wc -l)
+  check "$4" $(( ok == $3 ? 0 : 1 )) "correct=$ok/$3 $(awk -v w="$w" '$2!=w' "$1" | head -3 | tr '\n' ' ')"; }
+
+# baseline read on all nodes
+mark baseline_start; rd_all "$HF" "$data/f0" "$RUN/raw/read-baseline.txt"; mark baseline_end
+score "$RUN/raw/read-baseline.txt" "$data/f0" "$NS" read_baseline_all
+
+# ---- 3. kill interior parent and segment root (SIGKILL cu_fuse)
+for v in $IV $RV; do
+  say "SIGKILL cu_fuse on $v"
+  clush -w "$v" "pkill -KILL -u \$(id -u) -x cu_fuse; sleep 1; pgrep -u \$(id -u) -x cu_fuse || echo killed"
+done
+mark kill
+# "-" marks a role the plan could not fill (small trees); an empty field would shift $3
+for pair in "interior ${IR:--} f1" "root ${RR:--} f2"; do
+  set -- $pair; [ "$2" != - ] || { say "no $1 reader in this tree; skipping postkill_cold_read_${1}_child"; continue; }
+  t1=$(now); got=$(clush -w "$2" -t 600 -u 600 "md5sum $VIEW$data/$3 | cut -d' ' -f1" 2>&1 | awk -F': ' '{print $2}'); t2=$(now)
+  ok=1; [ "$got" = "$(want "$data/$3")" ] && ok=0; check "postkill_cold_read_${1}_child" "$ok" "$2 $3 took=$(echo "$t2 - $t1" | bc)s"
+done
+# every other survivor except the quiet set
+ACT=$RUN/active_hosts.txt
+printf '%s\n' "${HOSTS[@]}" | grep -vxF -f <(printf '%s\n' $IV $RV $QUIET) > "$ACT"
+mark postkill_read_start; rd_all "$ACT" "$data/f3" "$RUN/raw/read-postkill.txt"; mark postkill_read_end
+score "$RUN/raw/read-postkill.txt" "$data/f3" "$(wc -l < "$ACT")" postkill_read_active_survivors
+
+# ---- 4. health-check detection by quiet children (2 sweeps + slack)
+waitfor=$(( 2 * HC + 60 )); el=$(echo "$(now) - $(grep ^kill "$TIMES" | cut -f2)" | bc | cut -d. -f1)
+(( waitfor > el )) && { say "waiting $((waitfor - el)) s for health checks (HC=$HC)"; sleep $((waitfor - el)); }
+mark hc_window_end
+grep -h "NODE_FAILURE node=" "$JD"/logs/*-output.log 2>/dev/null | cut -c1-400 > "$RUN/raw/node_failure_lines.txt"
+for v in $IV $RV; do
+  say "victim $v: detecting daemons=$(grep -l "NODE_FAILURE node=$v " "$JD"/logs/*-output.log 2>/dev/null | wc -l) by=$(grep -h "NODE_FAILURE node=$v " "$JD"/logs/*-output.log | grep -o 'detected_by=[a-z_]*' | sort | uniq -c | tr '\n' ' ')"
+done
+for pair in "interior ${II:--} ${IV:--}" "root ${RI:--} ${RV:--}"; do
+  set -- $pair; [ "$2" != - ] && [ "$3" != - ] || { say "no $1 victim/idle child in this tree; skipping ${1} detection checks"; continue; }
+  # After a rebuild, other nodes' reads may be routed THROUGH the idle child, so it can
+  # legitimately find the dead parent on a forward before its health probe fires.
+  # Accept either path for the idle child, but report which one fired.
+  f=$(ls "$JD"/logs/"$2"-*-output.log | head -1)
+  line=$(grep -m1 -E "NODE_FAILURE node=$3 .*detected_by=(health_check|forward)" "$f")
+  how=$(echo "$line" | grep -o 'detected_by=[a-z_]*')
+  ok=1; [ -n "$line" ] && ok=0; check "idle_child_detects_${1}_victim" "$ok" "$2: $how; $(grep -c "missed probe" "$f") missed-probe lines; $(echo "$line" | cut -c1-23)"
+  # The health check itself must still have fired for this victim on at least one daemon.
+  nhc=$(grep -l "NODE_FAILURE node=$3 .*detected_by=health_check" "$JD"/logs/*-output.log 2>/dev/null | wc -l)
+  check "health_check_detects_${1}_victim" $(( nhc >= 1 ? 0 : 1 )) "daemons_detecting_by_health_check=$nhc"
+done
+
+# ---- 5. reads after rebuild on every survivor (quiet nodes included now)
+SURV=$RUN/survivors.txt; printf '%s\n' "${HOSTS[@]}" | grep -vxF -f <(printf '%s\n' $IV $RV) > "$SURV"
+mark postrebuild_read_start; rd_all "$SURV" "$data/f4" "$RUN/raw/read-postrebuild.txt"; mark postrebuild_read_end
+score "$RUN/raw/read-postrebuild.txt" "$data/f4" "$(wc -l < "$SURV")" postrebuild_read_all_survivors
+echo "rebuild ancestry of quiet nodes after rebuild:"; for h in $II $RI; do grep -h "rebuilt tree" "$JD"/logs/"$h"-*-output.log | tail -1 | grep -o 'rebuilt tree: .*' | cut -c1-220; done
+
+# ---- 6. stop
+clush -w "$IV,$RV" "fusermount3 -u -z $VIEW" 2>/dev/null
+mark stop_start
+"$COPPER_ROOT/build/stop_copper_aurora.sh" --manifest "$JD/daemon-identity.json" --job-id "$PBS_JOBID" > "$RUN/raw/stop-receipts.json" 2> "$RUN/raw/stop.err"
+src=$?; mark stop_end
+fb=$(python3 -c "import json;d=json.loads(open('$RUN/raw/stop-receipts.json').read().strip().splitlines()[-1]);print(d.get('ok'),' '.join(d.get('failed_before_stop',[])))" 2>&1)
+check stop "$src" "ok/failed_before_stop: $fb"
+fbo=0; for v in $IV $RV; do grep -qw "$v" <<<"$fb" || fbo=1; done; check stop_lists_both_victims $fbo "$fb"
+clush -f 256 --hostfile "$RUN/nodefile-short.txt" "echo procs=\$(pgrep -u $USER -x cu_fuse | wc -l) mounts=\$(grep -c ' $VIEW ' /proc/self/mountinfo)" > "$RUN/checks/post-stop.txt" 2>&1
+left=$(( NN - $(grep -c 'procs=0 mounts=0' "$RUN/checks/post-stop.txt") ))
+check no_daemon_or_mount_left $left "$(grep -v 'procs=0 mounts=0' "$RUN/checks/post-stop.txt" | head -3 | tr '\n' ' ')"
+(( left )) && clush -f 256 --hostfile "$RUN/nodefile-short.txt" "pkill -u $USER -x cu_fuse; sleep 2; fusermount3 -u -z $VIEW" >/dev/null 2>&1
+mark job_end
+awk -F'\t' 'NR>1{printf "%s %.1fs\n",$1,$2-p} {p=$2}' "$TIMES"
+say "DONE ${NN}n: $(grep -c ^PASS "$CHECKS") PASS, $(grep -c ^FAIL "$CHECKS") FAIL"

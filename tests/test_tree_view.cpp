@@ -6,8 +6,8 @@
 //  C. Mixed epochs cannot loop: following "parent in whatever epoch that node
 //     is on" always reaches a root in at most N hops.
 //  D. A removed node cannot build a view; segment count > members rejected.
-#include "copper/tree_view.h"
 #include "copper/node_tree.h"
+#include "copper/tree_view.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -16,19 +16,28 @@
 #include <random>
 #include <unordered_map>
 
-#define CHECK(e) do { if(!(e)) { std::fprintf(stderr, "%s:%d: CHECK failed: %s\n", __FILE__, __LINE__, #e); std::exit(1); } } while(0)
+#define CHECK(e)                                                                       \
+    do {                                                                               \
+        if(!(e)) {                                                                     \
+            std::fprintf(stderr, "%s:%d: CHECK failed: %s\n", __FILE__, __LINE__, #e); \
+            std::exit(1);                                                              \
+        }                                                                              \
+    } while(0)
 
 using namespace CopperTree;
 
 static std::vector<std::string> addrs(int n) {
     std::vector<std::string> v;
-    for(int i = 0; i < n; ++i) v.push_back("ofi+cxi://0x" + std::to_string(1000 + i));
+    for(int i = 0; i < n; ++i)
+        v.push_back("ofi+cxi://0x" + std::to_string(1000 + i));
     return v;
 }
 
 static void free_tree(Node* n) {
-    if(!n) return;
-    for(Node* c : n->children) free_tree(c);
+    if(!n)
+        return;
+    for(Node* c : n->children)
+        free_tree(c);
     delete n;
 }
 
@@ -38,15 +47,18 @@ static std::unordered_map<std::string, std::vector<std::string>> legacy_chains(c
     std::vector<std::string> copy = all;
     std::vector<std::string> done;
     for(const auto& a : all) {
-        if(out.count(a)) continue;
+        if(out.count(a))
+            continue;
         std::string me = a;
         auto seg = NodeTree::get_my_tree_segment(copy, me, trees);
         Node* root = NodeTree::build_my_tree(nullptr, seg);
         std::function<void(const Node*)> walk = [&](const Node* n) {
             std::vector<std::string> chain;
-            for(const Node* p = n->parent; p; p = p->parent) chain.push_back(p->addr);
+            for(const Node* p = n->parent; p; p = p->parent)
+                chain.push_back(p->addr);
             out[n->addr] = chain;
-            for(const Node* c : n->children) walk(c);
+            for(const Node* c : n->children)
+                walk(c);
         };
         walk(root);
         free_tree(root);
@@ -70,12 +82,13 @@ int main() {
             }
         }
     }
-    {   // the exact edges: 2048 and the fanout thresholds
+    { // the exact edges: 2048 and the fanout thresholds
         for(int n : {31, 32, 121, 122, 341, 342, 781, 782, 1555, 1556, 2048}) {
             auto all = addrs(n);
             for(int t : {1, 2, 3, 16}) {
                 auto legacy = legacy_chains(all, t);
-                for(int i = 0; i < n; ++i) CHECK(build_view(all, all[i], t, 0).ancestors == legacy[all[i]]);
+                for(int i = 0; i < n; ++i)
+                    CHECK(build_view(all, all[i], t, 0).ancestors == legacy[all[i]]);
                 checked += n;
             }
         }
@@ -90,15 +103,18 @@ int main() {
         const int t = 1 + static_cast<int>(rng() % std::min(16, n));
         auto all = addrs(n);
         std::unordered_map<std::string, int> rank;
-        for(int i = 0; i < n; ++i) rank[all[i]] = i;
+        for(int i = 0; i < n; ++i)
+            rank[all[i]] = i;
         // epoch chain: 0 = all, then remove a few nodes per epoch
         std::vector<std::vector<std::string>> epochs{all};
         for(int e = 1; e <= 3; ++e) {
             std::vector<std::string> failed;
             const int kill = static_cast<int>(rng() % std::max(1, n / 20 + 1));
-            for(int k = 0; k < kill; ++k) failed.push_back(epochs.back()[rng() % epochs.back().size()]);
+            for(int k = 0; k < kill; ++k)
+                failed.push_back(epochs.back()[rng() % epochs.back().size()]);
             auto next = without(epochs.back(), failed);
-            if(static_cast<int>(next.size()) < t) break;
+            if(static_cast<int>(next.size()) < t)
+                break;
             epochs.push_back(next);
         }
         std::vector<std::unordered_map<std::string, std::string>> parent_in(epochs.size());
@@ -121,11 +137,14 @@ int main() {
             while(true) {
                 std::vector<std::size_t> mine;
                 for(std::size_t e = 0; e < epochs.size(); ++e)
-                    if(std::find(epochs[e].begin(), epochs[e].end(), cur) != epochs[e].end()) mine.push_back(e);
-                if(mine.empty()) break;  // forwarded to a dead node: caller retries, still no loop
+                    if(std::find(epochs[e].begin(), epochs[e].end(), cur) != epochs[e].end())
+                        mine.push_back(e);
+                if(mine.empty())
+                    break; // forwarded to a dead node: caller retries, still no loop
                 const std::size_t e = mine[rng() % mine.size()];
                 auto it = parent_in[e].find(cur);
-                if(it == parent_in[e].end()) break;  // root in its epoch
+                if(it == parent_in[e].end())
+                    break; // root in its epoch
                 cur = it->second;
                 CHECK(++hops <= n);
             }
@@ -138,10 +157,18 @@ int main() {
         auto all = addrs(10);
         auto alive = without(all, {all[3]});
         bool threw = false;
-        try { build_view(alive, all[3], 2, 1); } catch(const std::invalid_argument&) { threw = true; }
+        try {
+            build_view(alive, all[3], 2, 1);
+        } catch(const std::invalid_argument&) {
+            threw = true;
+        }
         CHECK(threw);
         threw = false;
-        try { build_view(addrs(2), addrs(2)[0], 3, 0); } catch(const std::invalid_argument&) { threw = true; }
+        try {
+            build_view(addrs(2), addrs(2)[0], 3, 0);
+        } catch(const std::invalid_argument&) {
+            threw = true;
+        }
         CHECK(threw);
         // a dead root: the next lowest rank of that segment becomes root
         auto v = build_view(without(all, {all[0]}), all[1], 1, 1);

@@ -10,19 +10,20 @@
 #include <vector>
 
 static int failures = 0;
-#define CHECK(c)                                                         \
-    do {                                                                 \
-        if(!(c)) {                                                       \
+#define CHECK(c)                                                              \
+    do {                                                                      \
+        if(!(c)) {                                                            \
             std::fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); \
-            ++failures;                                                  \
-        }                                                                \
+            ++failures;                                                       \
+        }                                                                     \
     } while(0)
 
 using namespace CopperTree;
 
 static std::vector<std::string> addrs(int n) {
     std::vector<std::string> v;
-    for(int i = 0; i < n; ++i) v.push_back("a" + std::to_string(i));
+    for(int i = 0; i < n; ++i)
+        v.push_back("a" + std::to_string(i));
     return v;
 }
 
@@ -55,12 +56,12 @@ static void test_root_failure_promotes() {
     CHECK(*ts.current()->view.parent() == "a0");
     CHECK(ts.mark_dead("a0"));
     auto s = ts.current();
-    CHECK(s->view.is_root());              // a1 is the new segment root
-    CHECK(!s->authoritative_root);         // ...only because of a local mark
+    CHECK(s->view.is_root());      // a1 is the new segment root
+    CHECK(!s->authoritative_root); // ...only because of a local mark
     TreeState t2;
     t2.init(addrs(3), "a2", 1);
     t2.mark_dead("a0");
-    CHECK(*t2.current()->view.parent() == "a1");  // a2 now under a1
+    CHECK(*t2.current()->view.parent() == "a1"); // a2 now under a1
 }
 
 static void test_all_ancestors_dead() {
@@ -78,7 +79,7 @@ static void test_multi_tree_shrinks() {
     ts.init(addrs(4), "a3", 4);
     CHECK(ts.current()->view.is_root());
     CHECK(ts.mark_dead("a0"));
-    CHECK(ts.current()->view.is_root());  // 3 members, 3 trees
+    CHECK(ts.current()->view.is_root()); // 3 members, 3 trees
 }
 
 static void test_apply_epochs() {
@@ -112,7 +113,10 @@ static void test_lower_rank_property() {
     const int n = 64;
     const auto all = addrs(n);
     unsigned seed = 12345;
-    auto rnd = [&seed]() { seed = seed * 1103515245u + 12345u; return (seed >> 16) & 0x7fff; };
+    auto rnd = [&seed]() {
+        seed = seed * 1103515245u + 12345u;
+        return (seed >> 16) & 0x7fff;
+    };
     long views = 0;
     for(int trial = 0; trial < 200; ++trial) {
         const int me = 1 + static_cast<int>(rnd() % (n - 1));
@@ -122,7 +126,8 @@ static void test_lower_rank_property() {
         std::vector<std::string> dead;
         for(int step = 0; step < 20; ++step) {
             const int d = static_cast<int>(rnd() % n);
-            if(d == me) continue;
+            if(d == me)
+                continue;
             ts.mark_dead(all[d]);
             dead.push_back(all[d]);
             auto s = ts.current();
@@ -131,7 +136,8 @@ static void test_lower_rank_property() {
             for(const auto& a : s->view.ancestors) {
                 const int r = std::stoi(a.substr(1));
                 CHECK(r < prev);
-                for(const auto& x : dead) CHECK(x != a);
+                for(const auto& x : dead)
+                    CHECK(x != a);
                 prev = r;
             }
         }
@@ -149,28 +155,38 @@ static void test_concurrent_readers() {
         readers.emplace_back([&] {
             while(!stop.load()) {
                 auto s = ts.current();
-                if(!s->view.is_root()) CHECK(s->contains(*s->view.parent()));
+                if(!s->view.is_root())
+                    CHECK(s->contains(*s->view.parent()));
                 ++reads;
             }
         });
-    for(int i = 0; i < 200; ++i) ts.mark_dead("a" + std::to_string(i));
+    for(int i = 0; i < 200; ++i)
+        ts.mark_dead("a" + std::to_string(i));
     stop = true;
-    for(auto& t : readers) t.join();
+    for(auto& t : readers)
+        t.join();
     CHECK(reads.load() > 0);
 }
 
 struct FakeEp {
     std::string addr;
     static inline std::atomic<int> alive{0};
-    explicit FakeEp(std::string a) : addr(std::move(a)) { ++alive; }
-    ~FakeEp() { --alive; }
+    explicit FakeEp(std::string a) : addr(std::move(a)) {
+        ++alive;
+    }
+    ~FakeEp() {
+        --alive;
+    }
 };
 
 static void test_endpoint_cache() {
     {
         EndpointCache<FakeEp> cache;
         int lookups = 0;
-        auto lookup = [&lookups](const std::string& a) { ++lookups; return std::make_unique<FakeEp>(a); };
+        auto lookup = [&lookups](const std::string& a) {
+            ++lookups;
+            return std::make_unique<FakeEp>(a);
+        };
         cache.insert("p0", std::make_unique<FakeEp>("p0"));
         {
             EndpointCache<FakeEp>::Lease lease(cache);
@@ -208,7 +224,7 @@ static void test_endpoint_cache() {
         auto held = std::make_unique<EndpointCache<FakeEp>::Lease>(cache);
         const int before = FakeEp::alive.load();
         CHECK(!cache.close(std::chrono::milliseconds(50)));
-        CHECK(FakeEp::alive.load() == before);  // leaked, not freed
+        CHECK(FakeEp::alive.load() == before); // leaked, not freed
         held.reset();
     }
 }

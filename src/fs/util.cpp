@@ -1,9 +1,11 @@
 #include "util.h"
 
-#include <filesystem>
-#include <sstream>
-#include <mutex>
 #include "../startup/daemon_identity.h"
+#include <filesystem>
+#include <functional>
+#include <mutex>
+#include <sstream>
+#include <unordered_map>
 
 #include "../metric/ioctl_event.h"
 #include "../metric/metrics.h"
@@ -30,245 +32,145 @@ std::string Util::rel_to_abs_path(const char* path) {
     return abs_path;
 }
 
+namespace {
+// One command-line option: whether it takes a value and how to apply it.
+struct OptionSpec {
+    bool takes_value;
+    std::function<void(const std::string&)> apply;
+};
+
+int positive(const std::string& v, const char* name) {
+    return CopperStartup::parse_positive_timeout_ms(v, name);
+}
+
+void set_log_level(const std::string& v) {
+    Constants::log_level = std::stoi(v);
+    if(!Constants::is_valid_user_log_level(Constants::log_level))
+        throw std::runtime_error("-log_level must be in range 0-5");
+    Constants::startup_log_level = Constants::log_level;
+    Constants::operation_log_level = Constants::log_level;
+}
+
+std::function<void(const std::string&)> set_bool01(const std::string& flag, bool& target) {
+    return [flag, &target](const std::string& v) {
+        if(v != "0" && v != "1")
+            throw std::runtime_error(flag + " must be 0 or 1");
+        target = v == "1";
+    };
+}
+
+// Paths, network and logging.
+void add_general_options(std::unordered_map<std::string, OptionSpec>& o) {
+    o["--plus"] = {false, [](const std::string&) { Constants::fill_dir_plus = FUSE_FILL_DIR_PLUS; }};
+    o["-tpath"] = {true, [](const std::string& v) { Constants::target_path = v; }};
+    o["-vpath"] = {true, [](const std::string& v) { Constants::view_path = v; }};
+    o["-trees"] = {true, [](const std::string& v) { Constants::trees = atoi(v.c_str()); }};
+    o["-es"] = {true, [](const std::string& v) { Constants::es = std::stoi(v); }};
+    o["-nf"] = {true, [](const std::string& v) { Constants::job_nodefile = v; }};
+    o["-facility_address_book"] = {true, [](const std::string& v) { Constants::facility_address_book_path = v; }};
+    o["-prefiltered_address_book"] = {
+    true, [](const std::string& v) { Constants::prefiltered_address_book = std::stoi(v) != 0; }};
+    o["-net_type"] = {true, [](const std::string& v) { Constants::network_type = v; }};
+    o["-addr_write_sync_time"] = {true, [](const std::string& v) { Constants::address_write_sync_time = std::stoi(v); }};
+    o["-log_level"] = {true, set_log_level};
+    o["-startup_log_level"] = {
+    true, [](const std::string& v) { Constants::startup_log_level = CopperStartup::parse_log_level(v, "startup"); }};
+    o["-operation_log_level"] = {
+    true, [](const std::string& v) { Constants::operation_log_level = CopperStartup::parse_log_level(v, "operation"); }};
+    o["-log_type"] = {true, [](const std::string& v) { Constants::log_type = v; }};
+    o["-log_output_dir"] = {true, [](const std::string& v) { Constants::log_output_dir = v; }};
+}
+
+// Caching and profiling.
+void add_cache_and_profiling_options(std::unordered_map<std::string, OptionSpec>& o) {
+    o["-max_cacheable_byte_size"] = {
+    true, [](const std::string& v) { Constants::max_cacheable_byte_size = std::stoul(v); }};
+    o["-md_enoent_ttl_ms"] = {true, [](const std::string& v) { Constants::md_enoent_ttl_ms = std::stoi(v); }};
+    o["-profile_metrics"] = {false, [](const std::string&) { Constants::profile_metrics = true; }};
+    o["-profile_top_n"] = {true, [](const std::string& v) {
+                               Constants::profile_metrics = true;
+                               Constants::profile_top_n = std::stoi(v);
+                           }};
+    o["-profile_paths_full"] = {false, [](const std::string&) {
+                                    Constants::profile_metrics = true;
+                                    Constants::profile_paths_full = true;
+                                }};
+    o["-profile_snapshot_interval_s"] = {true, [](const std::string& v) {
+                                             Constants::profile_metrics = true;
+                                             Constants::profile_snapshot_interval_s = std::stoi(v);
+                                         }};
+}
+
+// Startup, storage and tree-failover timeouts.
+void add_timeout_and_failover_options(std::unordered_map<std::string, OptionSpec>& o) {
+    o["-engine_startup_timeout_ms"] = {
+    true, [](const std::string& v) { Constants::engine_startup_timeout_ms = positive(v, "engine startup"); }};
+    o["-parent_ready_timeout_ms"] = {
+    true, [](const std::string& v) { Constants::parent_ready_timeout_ms = positive(v, "parent readiness"); }};
+    o["-storage_call_timeout_ms"] = {
+    true, [](const std::string& v) { Constants::storage_call_timeout_ms = positive(v, "storage call"); }};
+    o["-storage_offload_threads"] = {
+    true, [](const std::string& v) { Constants::storage_offload_threads = positive(v, "storage offload threads"); }};
+    o["-tree_rebuild"] = {true, set_bool01("-tree_rebuild", Constants::tree_rebuild)};
+    o["-failover_direct_storage"] = {true, set_bool01("-failover_direct_storage", Constants::failover_direct_storage)};
+    o["-forward_rpc_timeout_ms"] = {
+    true, [](const std::string& v) { Constants::forward_rpc_timeout_ms = positive(v, "forward rpc"); }};
+    o["-forward_stall_probe_ms"] = {
+    true, [](const std::string& v) { Constants::forward_stall_probe_ms = positive(v, "forward stall probe"); }};
+    o["-health_probe_timeout_ms"] = {
+    true, [](const std::string& v) { Constants::health_probe_timeout_ms = positive(v, "health probe"); }};
+    o["-health_check_interval_s"] = {true, [](const std::string& v) {
+                                         Constants::health_check_interval_s = v == "0" ? 0 : positive(v, "health check interval");
+                                     }};
+    o["-health_fail_threshold"] = {
+    true, [](const std::string& v) { Constants::health_fail_threshold = positive(v, "health fail threshold"); }};
+}
+
+const std::unordered_map<std::string, OptionSpec>& copper_options() {
+    static const auto options = [] {
+        std::unordered_map<std::string, OptionSpec> o;
+        add_general_options(o);
+        add_cache_and_profiling_options(o);
+        add_timeout_and_failover_options(o);
+        return o;
+    }();
+    return options;
+}
+} // namespace
+
+// Consumes Copper's own options (setting Constants) and returns the rest,
+// which are passed through to FUSE.
 std::vector<std::string> Util::process_args(const int argc, char* argv[]) {
     umask(0);
-
-    auto original_string_args{std::vector<std::string>()};
-    for(int i{0}; i < argc; i++) {
-        std::string cur_string{argv[i]};
-        original_string_args.push_back(cur_string);
-    }
-
-    auto new_string_args{std::vector<std::string>()};
-    for(int i{0}; i < original_string_args.size();) {
-        if(original_string_args[i] == "--plus") {
-            Constants::fill_dir_plus = FUSE_FILL_DIR_PLUS;
-        } else if(original_string_args[i] == "-tpath") {
-            if(i + 1 >= original_string_args.size()) {
-                LOG(FATAL) << Constants::usage << std::endl;
-                throw std::runtime_error("no argument after -tpath");
-            }
-
-            Constants::target_path = std::string(argv[i + 1]);
-            LOG(DEBUG) << "-tpath was found: " << Constants::target_path << std::endl;
-            i += 2;
-        } else if(original_string_args[i] == "-trees") {
-            if(i + 1 >= original_string_args.size()) {
-                LOG(FATAL) << Constants::usage << std::endl;
-                throw std::runtime_error("no argument after -trees");
-            }
-
-            Constants::trees = atoi(argv[i + 1]);
-            LOG(DEBUG) << "-trees was found: " << Constants::trees << std::endl;
-            i += 2;
-        } else if(original_string_args[i] == "-vpath") {
-            if(i + 1 >= original_string_args.size()) {
-                LOG(FATAL) << Constants::usage << std::endl;
-                throw std::runtime_error("no argument after -vpath");
-            }
-
-            Constants::view_path = std::string(argv[i + 1]);
-            LOG(DEBUG) << "-vpath was found: " << Constants::view_path.value() << std::endl;
-            i += 2;
-        } else if(original_string_args[i] == "-log_level") {
-            if(i + 1 >= original_string_args.size()) {
-                LOG(FATAL) << Constants::usage << std::endl;
-                throw std::runtime_error("no argument after -log_level");
-            }
-
-            Constants::log_level = std::stoi(std::string(argv[i + 1]));
-            if(!Constants::is_valid_user_log_level(Constants::log_level)) {
-                throw std::runtime_error("-log_level must be in range 0-5");
-            }
-            Constants::startup_log_level = Constants::log_level;
-            Constants::operation_log_level = Constants::log_level;
-            LOG(DEBUG) << "-log_level was found: " << Constants::log_level << std::endl;
-            i += 2;
-        } else if(original_string_args[i] == "-startup_log_level") {
-            if(i + 1 >= original_string_args.size()) throw std::runtime_error("no argument after -startup_log_level");
-            Constants::startup_log_level = CopperStartup::parse_log_level(argv[i + 1], "startup");
-            i += 2;
-        } else if(original_string_args[i] == "-operation_log_level") {
-            if(i + 1 >= original_string_args.size()) throw std::runtime_error("no argument after -operation_log_level");
-            Constants::operation_log_level = CopperStartup::parse_log_level(argv[i + 1], "operation");
-            i += 2;
-        } else if(original_string_args[i] == "-engine_startup_timeout_ms") {
-            if(i + 1 >= original_string_args.size()) throw std::runtime_error("no argument after -engine_startup_timeout_ms");
-            Constants::engine_startup_timeout_ms = CopperStartup::parse_positive_timeout_ms(argv[i + 1], "engine startup");
-            i += 2;
-        } else if(original_string_args[i] == "-parent_ready_timeout_ms") {
-            if(i + 1 >= original_string_args.size()) throw std::runtime_error("no argument after -parent_ready_timeout_ms");
-            Constants::parent_ready_timeout_ms = CopperStartup::parse_positive_timeout_ms(argv[i + 1], "parent readiness");
-            i += 2;
-        } else if(original_string_args[i] == "-storage_call_timeout_ms") {
-            if(i + 1 >= original_string_args.size()) throw std::runtime_error("no argument after -storage_call_timeout_ms");
-            Constants::storage_call_timeout_ms = CopperStartup::parse_positive_timeout_ms(argv[i + 1], "storage call");
-            i += 2;
-        } else if(original_string_args[i] == "-storage_offload_threads") {
-            if(i + 1 >= original_string_args.size()) throw std::runtime_error("no argument after -storage_offload_threads");
-            Constants::storage_offload_threads = CopperStartup::parse_positive_timeout_ms(argv[i + 1], "storage offload threads");
-            i += 2;
-        } else if(original_string_args[i] == "-tree_rebuild" || original_string_args[i] == "-failover_direct_storage") {
-            const std::string flag = original_string_args[i];
-            if(i + 1 >= original_string_args.size()) throw std::runtime_error("no argument after " + flag);
-            const std::string value(argv[i + 1]);
-            if(value != "0" && value != "1") throw std::runtime_error(flag + " must be 0 or 1");
-            (flag == "-tree_rebuild" ? Constants::tree_rebuild : Constants::failover_direct_storage) = value == "1";
-            i += 2;
-        } else if(original_string_args[i] == "-forward_rpc_timeout_ms") {
-            if(i + 1 >= original_string_args.size()) throw std::runtime_error("no argument after -forward_rpc_timeout_ms");
-            Constants::forward_rpc_timeout_ms = CopperStartup::parse_positive_timeout_ms(argv[i + 1], "forward rpc");
-            i += 2;
-        } else if(original_string_args[i] == "-forward_stall_probe_ms") {
-            if(i + 1 >= original_string_args.size()) throw std::runtime_error("no argument after -forward_stall_probe_ms");
-            Constants::forward_stall_probe_ms = CopperStartup::parse_positive_timeout_ms(argv[i + 1], "forward stall probe");
-            i += 2;
-        } else if(original_string_args[i] == "-health_probe_timeout_ms") {
-            if(i + 1 >= original_string_args.size()) throw std::runtime_error("no argument after -health_probe_timeout_ms");
-            Constants::health_probe_timeout_ms = CopperStartup::parse_positive_timeout_ms(argv[i + 1], "health probe");
-            i += 2;
-        } else if(original_string_args[i] == "-health_check_interval_s") {
-            if(i + 1 >= original_string_args.size()) throw std::runtime_error("no argument after -health_check_interval_s");
-            const std::string value(argv[i + 1]);
-            Constants::health_check_interval_s =
-                value == "0" ? 0 : CopperStartup::parse_positive_timeout_ms(value, "health check interval");
-            i += 2;
-        } else if(original_string_args[i] == "-health_fail_threshold") {
-            if(i + 1 >= original_string_args.size()) throw std::runtime_error("no argument after -health_fail_threshold");
-            Constants::health_fail_threshold = CopperStartup::parse_positive_timeout_ms(argv[i + 1], "health fail threshold");
-            i += 2;
-        } else if(original_string_args[i] == "-es") {
-            if(i + 1 >= original_string_args.size()) {
-                LOG(FATAL) << Constants::usage << std::endl;
-                throw std::runtime_error("no argument after -es");
-            }
-
-            Constants::es = std::stoi(std::string(argv[i + 1]));
-            LOG(DEBUG) << "-es was found: " << Constants::es << std::endl;
-            i += 2;
-        } else if (original_string_args[i] == "-nf") {
-            if(i + 1 >= original_string_args.size()) {
-                LOG(FATAL) << Constants::usage << std::endl;
-                throw std::runtime_error("no argument after -nf");
-            }
-
-	        Constants::job_nodefile = std::string(argv[i+1]);
-            LOG(DEBUG) << "-nf was found: " << Constants::job_nodefile.value() << std::endl;
-            i += 2;
-        } else if(original_string_args[i] == "-facility_address_book") {
-            if(i + 1 >= original_string_args.size()) {
-                LOG(FATAL) << Constants::usage << std::endl;
-                throw std::runtime_error("no argument after -facility_address_book");
-            }
-
-            Constants::facility_address_book_path = std::string(argv[i+1]);
-            LOG(DEBUG) << "-facility_address_book was found: " << Constants::facility_address_book_path << std::endl;
-            i += 2;
-        } else if(original_string_args[i] == "-prefiltered_address_book") {
-            if(i + 1 >= original_string_args.size()) {
-                LOG(FATAL) << Constants::usage << std::endl;
-                throw std::runtime_error("no argument after -prefiltered_address_book");
-            }
-
-            Constants::prefiltered_address_book = std::stoi(std::string(argv[i + 1])) != 0;
-            LOG(DEBUG) << "-prefiltered_address_book was found: "
-                       << Constants::prefiltered_address_book << std::endl;
-            i += 2;
-        } else if(original_string_args[i] == "-max_cacheable_byte_size") {
-            if(i + 1 >= original_string_args.size()) {
-                LOG(FATAL) << Constants::usage << std::endl;
-                throw std::runtime_error("no argument after -max_cacheable_byte_size");
-            }
-
-            Constants::max_cacheable_byte_size = std::stoul(std::string(argv[i + 1]));
-            LOG(DEBUG) << "-max_cacheable_byte_size was found: " << Constants::max_cacheable_byte_size << std::endl;
-            i += 2;
-        } else if(original_string_args[i] == "-md_enoent_ttl_ms") {
-            if(i + 1 >= original_string_args.size()) {
-                LOG(FATAL) << Constants::usage << std::endl;
-                throw std::runtime_error("no argument after -md_enoent_ttl_ms");
-            }
-
-            Constants::md_enoent_ttl_ms = std::stoi(std::string(argv[i + 1]));
-            LOG(DEBUG) << "-md_enoent_ttl_ms was found: " << Constants::md_enoent_ttl_ms << std::endl;
-            i += 2;
-        } else if(original_string_args[i] == "-profile_metrics") {
-            Constants::profile_metrics = true;
-            LOG(DEBUG) << "-profile_metrics was found" << std::endl;
-            i += 1;
-        } else if(original_string_args[i] == "-profile_top_n") {
-            if(i + 1 >= original_string_args.size()) {
-                LOG(FATAL) << Constants::usage << std::endl;
-                throw std::runtime_error("no argument after -profile_top_n");
-            }
-
-            Constants::profile_metrics = true;
-            Constants::profile_top_n = std::stoi(std::string(argv[i + 1]));
-            LOG(DEBUG) << "-profile_top_n was found: " << Constants::profile_top_n << std::endl;
-            i += 2;
-        } else if(original_string_args[i] == "-profile_paths_full") {
-            Constants::profile_metrics = true;
-            Constants::profile_paths_full = true;
-            LOG(DEBUG) << "-profile_paths_full was found" << std::endl;
-            i += 1;
-        } else if(original_string_args[i] == "-profile_snapshot_interval_s") {
-            if(i + 1 >= original_string_args.size()) {
-                LOG(FATAL) << Constants::usage << std::endl;
-                throw std::runtime_error("no argument after -profile_snapshot_interval_s");
-            }
-
-            Constants::profile_metrics = true;
-            Constants::profile_snapshot_interval_s = std::stoi(std::string(argv[i + 1]));
-            LOG(DEBUG) << "-profile_snapshot_interval_s was found: " << Constants::profile_snapshot_interval_s << std::endl;
-            i += 2;
-        } else if(original_string_args[i] == "-net_type") {
-            if(i + 1 >= original_string_args.size()) {
-                LOG(FATAL) << Constants::usage << std::endl;
-                throw std::runtime_error("no argument after -net_type");
-            }
-
-            Constants::network_type = std::string(argv[i + 1]);
-            LOG(DEBUG) << "-net_type was found: " << Constants::network_type << std::endl;
-            i += 2;
-        } else if(original_string_args[i] == "-addr_write_sync_time") {
-            if(i + 1 >= original_string_args.size()) {
-                LOG(FATAL) << Constants::usage << std::endl;
-                throw std::runtime_error("no argument after -addr_write_sync_time");
-            }
-
-            Constants::address_write_sync_time = std::stoi(std::string(argv[i + 1]));
-            LOG(DEBUG) << "-addr_write_sync_time was found: " << Constants::address_write_sync_time << std::endl;
-            i += 2;
-        } else if(original_string_args[i] == "-log_type") {
-            if(i + 1 >= original_string_args.size()) {
-                LOG(FATAL) << Constants::usage << std::endl;
-                throw std::runtime_error("no argument after -log_type");
-            }
-
-            Constants::log_type = std::string(argv[i + 1]);
-            LOG(DEBUG) << "-log_type was found: " << Constants::log_type << std::endl;
-            i += 2;
-        } else if(original_string_args[i] == "-log_output_dir") {
-            if(i + 1 >= original_string_args.size()) {
-                LOG(FATAL) << Constants::usage << std::endl;
-                throw std::runtime_error("no argument after -log_output_dir");
-            }
-
-            Constants::log_output_dir = std::string(argv[i + 1]);
-            LOG(DEBUG) << "-log_output_dir was found: " << Constants::log_output_dir.value() << std::endl;
-            i += 2;
-        } else {
-            new_string_args.push_back(original_string_args[i]);
-            i++;
+    const std::vector<std::string> args(argv, argv + argc);
+    const auto& options = copper_options();
+    std::vector<std::string> passthrough;
+    for(std::size_t i = 0; i < args.size(); ++i) {
+        const auto it = options.find(args[i]);
+        if(it == options.end()) {
+            passthrough.push_back(args[i]);
+            continue;
         }
+        const OptionSpec& spec = it->second;
+        if(!spec.takes_value) {
+            spec.apply({});
+            LOG(DEBUG) << args[i] << " was found" << std::endl;
+            continue;
+        }
+        if(i + 1 >= args.size()) {
+            LOG(FATAL) << Constants::usage << std::endl;
+            throw std::runtime_error("no argument after " + args[i]);
+        }
+        spec.apply(args[i + 1]);
+        LOG(DEBUG) << args[i] << " was found: " << args[i + 1] << std::endl;
+        ++i;
     }
 
     if(!Constants::view_path.has_value()) {
         LOG(FATAL) << Constants::usage << std::endl;
         throw std::runtime_error("-vpath argument not found");
     }
-
-    return new_string_args;
+    return passthrough;
 }
 
 std::vector<std::byte> Util::read_ent_file(const std::string& path) {

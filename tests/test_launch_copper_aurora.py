@@ -31,10 +31,15 @@ class AuroraLauncherTest(unittest.TestCase):
         self.recovery_hosts = self.work / "recovery-hosts"
         self.nodefile = self.work / "nodes"
         self.unhealthy = self.work / "unhealthy-hosts"
+        self.dead_daemons = self.work / "dead-daemons"
+        self.membership_log = self.work / "membership.log"
+        self.membership_book = self.work / "membership-book"
+        self.stuck_path = self.work / "stuck-path-hosts"  # RPC ok, mount ok, probe path never resolves
+        self.reject_membership = self.work / "reject-membership-hosts"
+        self.probe_file = self.work / "probe-file"
+        self.probe_file.write_text("x")
         self.nodefile.write_text("node-a\nnode-b\n")
-        (self.build / "alcf_aurora_copper_addressbook.txt").write_text(
-            "node-a cxi://node-a\nnode-b cxi://node-b\n"
-        )
+        (self.build / "alcf_aurora_copper_addressbook.txt").write_text("node-a cxi://node-a\nnode-b cxi://node-b\n")
         self._write_executable(
             self.fakebin / "clush",
             f"""#!/bin/bash
@@ -55,7 +60,7 @@ if [[ "$remote" == *COPPER_%s* ]]; then
   fi
   rc=0
   while read -r host; do
-    if /bin/bash -c "$remote" >/tmp/copper-probe.$$ 2>&1; then
+    if FAKE_HOST="$host" /bin/bash -c "$remote" >/tmp/copper-probe.$$ 2>&1; then
       printf '%s: %s\\n' "$host" "$(cat /tmp/copper-probe.$$)"
     else
       rc=1; printf '%s: %s\\n' "$host" "$(cat /tmp/copper-probe.$$)"
@@ -66,6 +71,12 @@ if [[ "$remote" == *COPPER_%s* ]]; then
 fi
 if [[ -e {self._q(self.fail_launch)} && "$remote" == *cu_fuse* ]]; then
   exit 42
+fi
+if [[ "$remote" == *cu_fuse_membership* ]]; then
+  while read -r host; do
+    printf '%s: %s\\n' "$host" "$(FAKE_HOST="$host" /bin/bash -c "$remote" 2>&1)"
+  done < "$4"
+  exit 0
 fi
 exec env -i HOME="$HOME" USER="$USER" /bin/bash -c "$remote"
 """,
@@ -93,8 +104,31 @@ rm -f {self._q(self.mount_marker)}
         )
         self._write_executable(
             self.build / "cu_fuse_probe",
-            """#!/bin/bash
+            f"""#!/bin/bash
+grep -qxF "$4" {self._q(self.dead_daemons)} 2>/dev/null && exit 1
 exit 0
+""",
+        )
+        self._write_executable(
+            self.fakebin / "stat",
+            f"""#!/bin/bash
+grep -qxF "${{FAKE_HOST:-node-a}}" {self._q(self.stuck_path)} 2>/dev/null && exit 1
+exec /usr/bin/stat "$@"
+""",
+        )
+        self._write_executable(
+            self.fakebin / "hostname",
+            """#!/bin/bash
+echo "${FAKE_HOST:-node-a}"
+""",
+        )
+        self._write_executable(
+            self.build / "cu_fuse_membership",
+            f"""#!/bin/bash
+grep -qxF "$4" {self._q(self.reject_membership)} 2>/dev/null && {{ echo "COPPER_MEMBERSHIP_FAIL status=-1 timeout"; exit 1; }}
+printf '%s\\n' "$*" >> {self._q(self.membership_log)}
+cp "$3" {self._q(self.membership_book)}
+echo "COPPER_MEMBERSHIP_OK status=0 members=$(wc -l < "$3") epoch=$5"
 """,
         )
         self._write_executable(
@@ -106,7 +140,7 @@ printf 'PATH=%s\\nLD_LIBRARY_PATH=%s\\nFI_PROVIDER=%s\\nMARGO_CONFIG=%s\\nCOPPER
 [[ "${{LD_LIBRARY_PATH-}}" == {self._q(str(self.work / 'runtime libs'))} ]] || exit 86
 [[ ":$PATH:" == *{self._q(':' + str(self.fakebin) + ':')}* ]] || exit 87
 if [[ ! -e {self._q(self.no_mount)} ]]; then
-  : > {self._q(self.mount_marker)}
+  printf 'cu_fuse %s fuse.cu_fuse rw 0 0\\n' {self._q(str(self.mount).replace(' ', chr(92) + '040'))} > {self._q(self.mount_marker)}
 fi
 mkdir -p {self._q(self.launch_logs)}
 printf 'provider registration completed after 100 us\n' > {self._q(self.launch_logs / 'node-a-output.log')}
@@ -153,11 +187,26 @@ RECORDS
                 "LD_LIBRARY_PATH": str(self.work / "runtime libs"),
                 "FI_PROVIDER": "cxi;safe value",
                 "MARGO_CONFIG": "value with spaces;$(false)",
+                "COPPER_RECHECK_TIMEOUT": "2",
+                "COPPER_MOUNT_TABLE": str(self.mount_marker),
             }
         )
         return subprocess.run(
-            ["bash", str(LAUNCHER), "-s", "0", "-d", str(self.work / "logs"), "-v", str(self.mount),
-             "-R", "1", "-B", "0", *extra],
+            [
+                "bash",
+                str(LAUNCHER),
+                "-s",
+                "0",
+                "-d",
+                str(self.work / "logs"),
+                "-v",
+                str(self.mount),
+                "-R",
+                "1",
+                "-B",
+                "0",
+                *extra,
+            ],
             env=env,
             text=True,
             stdout=subprocess.PIPE,
@@ -182,7 +231,7 @@ RECORDS
     def test_launch_directory_is_private(self):
         result = self.run_launcher()
         self.assertEqual(result.returncode, 0, result.stdout)
-        self.assertEqual((self.work/'logs'/'123').stat().st_mode & 0o777, 0o700)
+        self.assertEqual((self.work / 'logs' / '123').stat().st_mode & 0o777, 0o700)
 
     def test_missing_daemon_record_fails_closed_after_ready_probe(self):
         daemon = self.build / 'cu_fuse'
@@ -190,7 +239,7 @@ RECORDS
         result = self.run_launcher()
         self.assertNotEqual(result.returncode, 0, result.stdout)
         self.assertIn('daemon identity collection failed', result.stdout)
-        self.assertFalse((self.work/'logs'/'123'/'daemon-identity.json').exists())
+        self.assertFalse((self.work / 'logs' / '123' / 'daemon-identity.json').exists())
 
     def test_runtime_environment_is_serialized_for_remote_rank(self):
         result = self.run_launcher()
@@ -259,7 +308,8 @@ set -eu
 cp "$1" {self._q(self.recovery_hosts)}
 test "$2" = 1
 rm -f {self._q(self.no_mount)}
-touch {self._q(self.mount_marker)} {self._q(self.recovery_ran)}
+printf 'cu_fuse %s fuse.cu_fuse rw 0 0\\n' {self._q(str(self.mount).replace(' ', chr(92) + '040'))} > {self._q(self.mount_marker)}
+touch {self._q(self.recovery_ran)}
 """,
         )
         result = self.run_launcher("-H", str(hook), "-K", "1")
@@ -282,9 +332,9 @@ touch {self._q(self.mount_marker)} {self._q(self.recovery_ran)}
     def test_every_launcher_clush_call_uses_raised_fanout(self):
         result = self.run_launcher()
         self.assertEqual(result.returncode, 0, result.stdout)
-        calls = [l for l in self.clush_log.read_text().splitlines() if "--hostfile" in l]
+        calls = [c for c in self.clush_log.read_text().splitlines() if "--hostfile" in c]
         self.assertTrue(calls)
-        self.assertTrue(all(l.startswith("-f 256 --hostfile") for l in calls), calls)
+        self.assertTrue(all(c.startswith("-f 256 --hostfile") for c in calls), calls)
 
     def test_category_and_timeout_options_reach_cu_fuse(self):
         result = self.run_launcher("-L", "5", "-O", "1", "-X", "9000", "-Y", "8000")
@@ -303,9 +353,27 @@ touch {self._q(self.mount_marker)} {self._q(self.recovery_ran)}
             self.assertIn("-net_type cxi://cxi0", self.clush_log.read_text())
 
     def test_discovery_uses_pals_mpiexec_not_mpirun(self):
-        text = LAUNCHER.read_text()
-        self.assertNotIn("mpirun", text)
-        self.assertIn('-n "${nnodes}" -ppn 1', text); self.assertIn('/opt/cray/pals/*/bin/mpiexec', text)
+        # Executed: discover mode must launch one discovery rank per healthy node
+        # through PALS mpiexec (never mpirun) and select the cxi0 column.
+        log = self.work / "mpiexec.log"
+        self._write_executable(self.fakebin / "mpirun", "#!/bin/bash\nexit 99\n")
+        self._write_executable(
+            self.fakebin / "mpiexec",
+            f"""#!/bin/bash
+printf '%s\\n' "$@" > {self._q(log)}
+printf 'host | cxi0 | cxi1\\n'
+printf 'node-a | cxi://disc-a | x\\n'
+printf 'node-b | cxi://disc-b | x\\n'
+""",
+        )
+        self._write_executable(self.build / "list_cxi_hsn_thallium", "#!/bin/bash\nexit 0\n")
+        result = self.run_launcher("-a", "discover")
+        self.assertEqual(result.returncode, 0, result.stdout)
+        args = log.read_text().splitlines()
+        self.assertEqual(args[:4], ["-n", "2", "-ppn", "1"])
+        self.assertEqual(args[-1], str(self.build / "list_cxi_hsn_thallium"))
+        book = (self.launch_logs / "copper_address_book.txt").read_text()
+        self.assertEqual(book, "node-a cxi://disc-a\nnode-b cxi://disc-b\n")
 
     def test_failed_rank_launch_cleans_up_daemons_and_mounts(self):
         self.fail_launch.touch()
@@ -321,11 +389,11 @@ touch {self._q(self.mount_marker)} {self._q(self.recovery_ran)}
         self.assertIn("cleaning up failed launch", result.stdout)
         self.assertIn("COPPER_CLEANUP_OK", result.stdout)
 
-
     def test_unhealthy_node_is_reported_and_excluded_from_tree(self):
         self.nodefile.write_text("node-a\nnode-b\nnode-c\n")
         (self.build / "alcf_aurora_copper_addressbook.txt").write_text(
-            "node-a cxi://node-a\nnode-b cxi://node-b\nnode-c cxi://node-c\n")
+            "node-a cxi://node-a\nnode-b cxi://node-b\nnode-c cxi://node-c\n"
+        )
         self.unhealthy.write_text("node-b\n")
         result = self.run_launcher()
         self.assertEqual(result.returncode, 0, result.stdout)
@@ -340,7 +408,7 @@ touch {self._q(self.mount_marker)} {self._q(self.recovery_ran)}
         book = (logs / "copper_address_book.txt").read_text()
         self.assertNotIn("node-b", book)
         self.assertEqual(book.split()[::2], ["node-a", "node-c"])
-        launch = [l for l in self.clush_log.read_text().splitlines() if " -tpath / -vpath " in l]
+        launch = [c for c in self.clush_log.read_text().splitlines() if " -tpath / -vpath " in c]
         self.assertTrue(launch, launch)
         self._assert_launch_targets(launch[0], ["node-a", "node-c"])
         self.assertIn("-health_check_interval_s 120", launch[0])
@@ -363,6 +431,160 @@ touch {self._q(self.mount_marker)} {self._q(self.recovery_ran)}
         self.assertNotIn("NODE_FAILURE at start", result.stdout)
         self.assertNotIn("COPPER_HEALTH_", self.clush_log.read_text())
         self.assertIn("-health_check_interval_s 30", self.clush_log.read_text())
+
+    def _three_nodes_one_dies_at_startup(self):
+        # 9214016 shape: node-b passed the prefilter, its daemon then vanished during
+        # startup (no process, no RPC answer) while its mount stayed behind.
+        self.nodefile.write_text("node-a\nnode-b\nnode-c\n")
+        (self.build / "alcf_aurora_copper_addressbook.txt").write_text(
+            "node-a cxi://node-a\nnode-b cxi://node-b\nnode-c cxi://node-c\n"
+        )
+        self.dead_daemons.write_text("node-b\n")
+
+    def test_daemon_dead_at_startup_is_dropped_and_launch_proceeds(self):
+        self._three_nodes_one_dies_at_startup()
+        result = self.run_launcher("-R", "30")
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertIn("daemon gone on node-b", result.stdout)
+        self.assertIn(
+            "NODE_FAILURE at startup: 1 of 3 daemon(s) never became ready and are dropped from the tree: node-b [daemon_gone: no cu_fuse process",
+            result.stdout,
+        )
+        self.assertIn("membership epoch 1 applied on 2/2 survivor(s)", result.stdout)
+        self.assertIn(
+            "proceeding with 2 of 3 launched node(s) after dropping 1 at startup (membership epoch 1)", result.stdout
+        )
+        # the survivors got the startup address book minus node-b, original order, epoch 1
+        self.assertEqual(self.membership_book.read_text().split()[::2], ["node-a", "node-c"])
+        pushes = self.membership_log.read_text().splitlines()
+        self.assertEqual(len(pushes), 2)
+        self.assertTrue(all(p.split()[1] == "0" and p.split()[-1] == "1" for p in pushes), pushes)
+        self.assertEqual(sorted(p.split()[3] for p in pushes), ["node-a", "node-c"])
+        logs = self.work / "logs" / "123" / "logs"
+        self.assertEqual((logs / "node_file.txt").read_text().split(), ["node-a", "node-c"])
+        self.assertEqual((logs / "node_file-initial.txt").read_text().split(), ["node-a", "node-b", "node-c"])
+        self.assertEqual((logs / "dropped-at-startup-hosts.txt").read_text().split(), ["node-b"])
+        self.assertIn("COPPER_CLEANUP_OK", (logs / "dropped-host-cleanup.txt").read_text())
+        identity = json.loads((self.work / "logs" / "123" / "daemon-identity.json").read_text())
+        self.assertEqual(identity["expected_hosts"], ["node-a", "node-c"])
+        summary = json.loads((self.work / "logs" / "123" / "startup-summary.json").read_text())
+        self.assertEqual(summary["status"], "ready")
+        self.assertEqual(summary["dropped_at_startup"], ["node-b"])
+        self.assertEqual(summary["membership_epoch"], 1)
+        self.assertEqual(summary["counts"]["launched"], 3)
+        self.assertEqual(summary["expected_nodes"], 2)
+        # did not wait out the readiness timeout
+        self.assertNotIn("readiness attempt=5 ", result.stdout)
+
+    def test_drop_can_be_disabled(self):
+        self._three_nodes_one_dies_at_startup()
+        result = self.run_launcher("-D", "0")
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertNotIn("NODE_FAILURE at startup", result.stdout)
+        self.assertIn("readiness barrier failed", result.stdout)
+        self.assertFalse(self.membership_log.exists())
+
+    def test_drop_respects_minimum_healthy_nodes(self):
+        self._three_nodes_one_dies_at_startup()
+        result = self.run_launcher("-W", "3")
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn("only 2 ready node(s) after dropping 1; need at least 3 (-W)", result.stdout)
+        self.assertIn("cleaning up failed launch on all nodes", result.stdout)
+        self.assertFalse(self.membership_log.exists())
+
+    def test_failed_membership_push_fails_closed(self):
+        self._three_nodes_one_dies_at_startup()
+        self._write_executable(
+            self.build / "cu_fuse_membership",
+            "#!/bin/bash\necho 'COPPER_MEMBERSHIP_FAIL status=-1 unreachable'\nexit 1\n",
+        )
+        result = self.run_launcher()
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn("membership update did not reach every survivor; launch fails closed", result.stdout)
+
+    def test_missing_membership_tool_fails_closed(self):
+        self._three_nodes_one_dies_at_startup()
+        (self.build / "cu_fuse_membership").unlink()
+        result = self.run_launcher()
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn("cannot drop not-ready node(s): membership tool missing", result.stdout)
+
+    def _five_nodes(self):
+        hosts = ["node-a", "node-b", "node-c", "node-d", "node-e"]
+        self.nodefile.write_text("\n".join(hosts) + "\n")
+        (self.build / "alcf_aurora_copper_addressbook.txt").write_text("".join(f"{h} cxi://{h}\n" for h in hosts))
+
+    def test_two_unexplained_deaths_are_both_dropped(self):
+        # 9225544 shape: the planned victim plus a second daemon that died on its own.
+        self._five_nodes()
+        self.dead_daemons.write_text("node-b\nnode-d\n")
+        result = self.run_launcher("-R", "30")
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertIn("NODE_FAILURE at startup: 2 of 5 daemon(s) never became ready", result.stdout)
+        self.assertIn("node-b [daemon_gone", result.stdout)
+        self.assertIn("node-d [daemon_gone", result.stdout)
+        self.assertIn("membership epoch 1 applied on 3/3 survivor(s)", result.stdout)
+        self.assertIn(
+            "proceeding with 3 of 5 launched node(s) after dropping 2 at startup (membership epoch 1)", result.stdout
+        )
+        self.assertEqual(self.membership_book.read_text().split()[::2], ["node-a", "node-c", "node-e"])
+
+    def test_host_still_unready_on_rebuilt_tree_is_dropped_next_round(self):
+        # node-c answers RPC but never resolves the path: excused once as a possible
+        # victim of dead node-b, then dropped on the rebuilt tree (epoch 2).
+        self._five_nodes()
+        self.dead_daemons.write_text("node-b\n")
+        self.stuck_path.write_text("node-c\n")
+        result = self.run_launcher("-R", "30", "-p", str(self.probe_file))
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertIn(
+            "NODE_FAILURE at startup: 1 of 5 daemon(s) never became ready and are dropped from the tree: node-b",
+            result.stdout,
+        )
+        self.assertIn(
+            "NODE_FAILURE after rebuild (epoch 1): 1 of 4 daemon(s) never became ready and are dropped from the tree: node-c [not ready",
+            result.stdout,
+        )
+        self.assertIn("membership epoch 2 applied on 3/3 survivor(s)", result.stdout)
+        self.assertIn(
+            "proceeding with 3 of 5 launched node(s) after dropping 2 at startup (membership epoch 2)", result.stdout
+        )
+        self.assertEqual(self.membership_book.read_text().split()[::2], ["node-a", "node-d", "node-e"])
+        logs = self.work / "logs" / "123" / "logs"
+        self.assertEqual((logs / "dropped-at-startup-hosts.txt").read_text().split(), ["node-b", "node-c"])
+        summary = json.loads((self.work / "logs" / "123" / "startup-summary.json").read_text())
+        self.assertEqual((summary["membership_epoch"], summary["expected_nodes"]), (2, 3))
+
+    def test_unexplained_unready_host_without_dead_ancestor_is_dropped(self):
+        self._five_nodes()
+        self.stuck_path.write_text("node-e\n")
+        result = self.run_launcher("-R", "2", "-p", str(self.probe_file))
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertIn(
+            "NODE_FAILURE at startup: 1 of 5 daemon(s) never became ready and are dropped from the tree: node-e [not ready",
+            result.stdout,
+        )
+        self.assertIn(
+            "proceeding with 4 of 5 launched node(s) after dropping 1 at startup (membership epoch 1)", result.stdout
+        )
+
+    def test_survivor_rejecting_membership_is_dropped_and_epoch_repushed(self):
+        self._five_nodes()
+        self.dead_daemons.write_text("node-b\n")
+        self.reject_membership.write_text("node-d\n")
+        result = self.run_launcher("-R", "30")
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertIn("membership epoch 1 applied on 3/4 survivor(s)", result.stdout)
+        self.assertIn(
+            "NODE_FAILURE at membership epoch 1: 1 of 4 daemon(s) never became ready and are dropped from the tree: node-d [membership update not accepted]",
+            result.stdout,
+        )
+        self.assertIn("membership epoch 2 applied on 3/3 survivor(s)", result.stdout)
+        self.assertIn(
+            "proceeding with 3 of 5 launched node(s) after dropping 2 at startup (membership epoch 2)", result.stdout
+        )
+        self.assertEqual(self.membership_book.read_text().split()[::2], ["node-a", "node-c", "node-e"])
+
 
 if __name__ == "__main__":
     unittest.main()

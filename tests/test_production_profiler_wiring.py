@@ -18,7 +18,7 @@ class ProductionProfilerWiringTest(unittest.TestCase):
         self.assertNotIn("#define CHECK_RECURSIVE", fuse)
         for operation, (begin, end, source) in callbacks.items():
             with self.subTest(operation=operation):
-                callback = fuse[fuse.index(begin):fuse.index(end, fuse.index(begin))]
+                callback = fuse[fuse.index(begin) : fuse.index(end, fuse.index(begin))]
                 start = callback.index("Metric::start_cache_operation")
                 rejection = callback.index("Util::is_recursive_path_string")
                 completion = callback.index("Metric::stop_cache_operation", rejection)
@@ -53,32 +53,45 @@ class ProductionProfilerWiringTest(unittest.TestCase):
 
     def test_ioctl_stream_failure_returns_same_negative_status_to_metrics(self):
         fuse = (ROOT / "src/fs/cu_fuse.cpp").read_text()
-        macro = fuse[fuse.index("#define IOCTL_GET_FS_STREAM"):fuse.index("static int cu_fuse_ioctl")]
+        macro = fuse[fuse.index("#define IOCTL_GET_FS_STREAM") : fuse.index("static int cu_fuse_ioctl")]
         self.assertIn("negative_errno_or_eio", macro)
         self.assertIn("Metric::stop_cache_operation", macro)
         self.assertIn("OperationResult::neg", macro)
         self.assertNotIn("Constants::fs_operation_error", macro)
 
     def test_read_fault_paths_are_negative_and_share_cache_admission_rule(self):
-        provider = (ROOT / "src/copper/server_local_cache_provider.cpp").read_text()
-        start = provider.index("void ServerLocalCacheProvider::rpcRead(")
-        end = provider.index("void ServerLocalCacheProvider::rpcReaddir(", start)
-        read = provider[start:end]
-        # Parent-forward fault paths (timeout, transport error, dead
-        # ancestors) live in forward_with_failover(); every failure it returns
-        # goes through make_failure() with a negative errno.
-        self.assertIn("forward_with_failover<read_return_type>", read)
-        self.assertIn("read_return_type(status, std::vector<std::byte>{})", read)
+        # Whitespace-insensitive: clang-format may wrap any of these lines.
+        provider = " ".join((ROOT / "src/copper/server_local_cache_provider.cpp").read_text().split())
+
+        def section(start, end):
+            i = provider.index(start)
+            return provider[i : provider.index(end, i)]
+
+        # rpcRead is the shared path-RPC flow instantiated for reads.
+        rpc_read = section("void ServerLocalCacheProvider::rpcRead(", "void ServerLocalCacheProvider::rpcReaddir(")
+        self.assertIn("serve_path_rpc<ReadOps>(", rpc_read)
+        read = section("struct ReadOps {", "struct ReaddirOps {")
+        # Every read fault reply is a negative errno with an empty payload.
+        self.assertIn("return Reply(status, std::vector<std::byte>{});", read)
         self.assertGreaterEqual(read.count("-EIO"), 2)
-        helper = provider[provider.index("std::optional<Reply> forward_with_failover("):
-                          provider.index("std::string ServerLocalCacheProvider::host_of(")]
-        failures = re.findall(r"make_failure\(([^)]*)\)", helper)
-        self.assertGreaterEqual(len(failures), 4)
-        for status in failures:
-            self.assertTrue(status.startswith("-E"), status)
-        self.assertNotIn("make_failure(0", helper)
-        self.assertIn("if(!cached && CopperError::is_success(read_response.first))", read)
         self.assertNotIn("-Constants::", read)
+        # Only successful reads are cacheable, and admission skips replies already cached.
+        self.assertIn("static bool cacheable(const Reply& r) { return CopperError::is_success(r.first); }", read)
+        admit = section("void admit_to_cache(", "void serve_path_rpc(")
+        self.assertLess(admit.index("if(cached)"), admit.index("Ops::cacheable(reply)"))
+        # Parent-forward fault paths (timeout, transport error, dead ancestors)
+        # all go through make_failure() with a negative errno.
+        fetch = section("fetch_from_tree(const tl::engine& engine", "void admit_to_cache(")
+        self.assertIn("forward_with_failover<Reply>(target, std::move(snap), &Ops::failure)", fetch)
+        helper = section(
+            "std::optional<Reply> forward_with_failover(", "std::string ServerLocalCacheProvider::host_of("
+        )
+        failures = re.findall(r"make_failure\((-E[A-Z]+|forward_failure_status\()", helper)
+        self.assertGreaterEqual(len(failures), 4)
+        self.assertEqual(len(failures), len(re.findall(r"make_failure\(", helper)))
+        self.assertNotIn("make_failure(0", helper)
+        status = section("int forward_failure_status(", "std::optional<Reply> forward_with_failover(")
+        self.assertIn("? -ETIMEDOUT : -EIO;", status)
 
     def test_every_registered_fuse_callback_is_metric_wrapped(self):
         fuse = (ROOT / "src/fs/cu_fuse.cpp").read_text()
@@ -90,11 +103,13 @@ class ProductionProfilerWiringTest(unittest.TestCase):
         destroy_complete = fuse.index("Metric::stop_operation(OperationFunction::destroy")
         final_report = fuse.index("Util::log_profiling_metrics(Constants::output_filename_path);", destroy_complete)
         self.assertLess(destroy_complete, final_report)
-        destroy = fuse[fuse.index("static void cu_fuse_destroy("):fuse.index("static int cu_fuse_readlink(")]
+        destroy = fuse[fuse.index("static void cu_fuse_destroy(") : fuse.index("static int cu_fuse_readlink(")]
         # kind=final must be the last bundle: no closing reset interval after it.
-        self.assertNotIn("reset_fs()", destroy[destroy.index("Util::log_profiling_metrics(Constants::output_filename_path);"):])
+        self.assertNotIn(
+            "reset_fs()", destroy[destroy.index("Util::log_profiling_metrics(Constants::output_filename_path);") :]
+        )
         self.assertIn("Util::clear_cache_tables();", destroy)
-        init = fuse[fuse.index("static void* cu_fuse_init("):fuse.index("static void cu_fuse_destroy(")]
+        init = fuse[fuse.index("static void* cu_fuse_init(") : fuse.index("static void cu_fuse_destroy(")]
         self.assertNotIn("std::raise(SIGTERM)", init)
         self.assertEqual(init.count("abort_init_and_unmount();"), 2)
         self.assertIn("fuse_unmount(", fuse)

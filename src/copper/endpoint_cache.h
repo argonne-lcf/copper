@@ -29,7 +29,8 @@ template <typename Ep> class EndpointCache {
         public:
         explicit Lease(EndpointCache& owner) : owner_(owner) {
             std::lock_guard<std::mutex> g(owner_.mtx_);
-            if(owner_.closed_) throw std::runtime_error("endpoint cache closed: shutdown in progress");
+            if(owner_.closed_)
+                throw std::runtime_error("endpoint cache closed: shutdown in progress");
             ++owner_.users_;
         }
         ~Lease() {
@@ -43,14 +44,17 @@ template <typename Ep> class EndpointCache {
             {
                 std::lock_guard<std::mutex> g(owner_.mtx_);
                 auto it = owner_.map_.find(addr);
-                if(it != owner_.map_.end()) return *it->second;
+                if(it != owner_.map_.end())
+                    return *it->second;
             }
-            std::unique_ptr<Ep> fresh = lookup(addr);  // may throw; nothing inserted then
-            if(!fresh) throw std::runtime_error("endpoint lookup returned null for " + addr);
+            std::unique_ptr<Ep> fresh = lookup(addr); // may throw; nothing inserted then
+            if(!fresh)
+                throw std::runtime_error("endpoint lookup returned null for " + addr);
             std::lock_guard<std::mutex> g(owner_.mtx_);
             auto [it, inserted] = owner_.map_.emplace(addr, std::move(fresh));
-            if(inserted) ++owner_.lookups_;
-            return *it->second;  // a racing duplicate is dropped by `fresh`'s destructor
+            if(inserted)
+                ++owner_.lookups_;
+            return *it->second; // a racing duplicate is dropped by `fresh`'s destructor
         }
 
         private:
@@ -60,7 +64,8 @@ template <typename Ep> class EndpointCache {
     // Startup pre-resolution (before any handler runs).
     void insert(const std::string& addr, std::unique_ptr<Ep> ep) {
         std::lock_guard<std::mutex> g(mtx_);
-        if(map_.emplace(addr, std::move(ep)).second) ++lookups_;
+        if(map_.emplace(addr, std::move(ep)).second)
+            ++lookups_;
     }
 
     bool contains(const std::string& addr) const {
@@ -94,7 +99,8 @@ template <typename Ep> class EndpointCache {
                     return true;
                 }
                 if(std::chrono::steady_clock::now() >= end) {
-                    for(auto& kv : map_) (void)kv.second.release();  // never free under a live lease
+                    for(auto& kv : map_)
+                        (void)kv.second.release(); // never free under a live lease
                     map_.clear();
                     return false;
                 }
@@ -111,4 +117,4 @@ template <typename Ep> class EndpointCache {
     long lookups_ = 0;
 };
 
-#endif  // COPPER_ENDPOINT_CACHE_H
+#endif // COPPER_ENDPOINT_CACHE_H

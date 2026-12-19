@@ -1,22 +1,23 @@
-#include "async_log_sink.h"
 #include "cu_fuse.h"
+#include "../metric/profiling.h"
+#include "../startup/daemon_identity.h"
+#include "../startup/fatal_signal.h"
+#include "../startup/startup_tools.h"
+#include "../startup/startup_watchdog.h"
+#include "async_log_sink.h"
 #include "error_status.h"
 #include "fuse_policy.h"
-#include "../metric/profiling.h"
-#include "../startup/startup_tools.h"
-#include "../startup/daemon_identity.h"
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
+#include <condition_variable>
+#include <csignal>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
-#include <thread>
-#include <condition_variable>
-#include <cerrno>
 #include <memory>
-#include <cstdlib>
-#include <csignal>
-#include "../startup/startup_watchdog.h"
+#include <thread>
 
 namespace tl = thallium;
 
@@ -56,6 +57,7 @@ void startup_phase(const std::string& phase, CopperStartup::PhaseState state,
         std::lock_guard<std::timed_mutex> guard(g_startup_phase_mtx);
         g_startup_phase = phase;
     }
+    CopperStartup::note_fatal_phase(phase);
     if(g_startup_telemetry) g_startup_telemetry->record(phase, state, detail);
 }
 
@@ -102,9 +104,12 @@ std::condition_variable g_health_cv;
 std::string json_escape(const std::string& in) {
     std::string out;
     for(const char c : in) {
-        if(c == '"' || c == '\\') out += '\\', out += c;
-        else if(static_cast<unsigned char>(c) < 0x20) out += ' ';
-        else out += c;
+        if(c == '"' || c == '\\')
+            out += '\\', out += c;
+        else if(static_cast<unsigned char>(c) < 0x20)
+            out += ' ';
+        else
+            out += c;
     }
     return out;
 }
@@ -115,13 +120,14 @@ void drain_failure_reports() {
         std::lock_guard<std::mutex> g(ServerLocalCacheProvider::failure_reports_mtx);
         reports.swap(ServerLocalCacheProvider::failure_reports);
     }
-    if(reports.empty()) return;
+    if(reports.empty())
+        return;
     try {
         const auto dir = std::filesystem::path(Constants::logs_dir()) / "membership" / "reports";
         std::filesystem::create_directories(dir);
         std::ofstream out(dir / (Constants::my_hostname + "-" + Constants::pid + ".jsonl"), std::ios::app);
-        const auto wall = std::chrono::duration_cast<std::chrono::seconds>(
-                              std::chrono::system_clock::now().time_since_epoch()).count();
+        const auto wall =
+        std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count();
         for(const auto& r : reports) {
             out << "{\"reporter\":\"" << json_escape(Constants::my_hostname) << "\",\"failed_host\":\""
                 << json_escape(ServerLocalCacheProvider::host_of(r.failed_addr)) << "\",\"failed_addr\":\""
@@ -131,7 +137,8 @@ void drain_failure_reports() {
                 << "\",\"written_at\":" << wall << "}\n";
         }
         out.flush();
-        if(!out) throw std::runtime_error("write failed");
+        if(!out)
+            throw std::runtime_error("write failed");
     } catch(const std::exception& e) {
         LOG(ERROR) << "could not write node failure report: " << e.what() << std::endl;
     }
@@ -143,21 +150,24 @@ void stop_health_thread() {
         ServerLocalCacheProvider::health_stop.store(true);
     }
     g_health_cv.notify_all();
-    if(g_health_thread.joinable()) g_health_thread.join();
+    if(g_health_thread.joinable())
+        g_health_thread.join();
     drain_failure_reports();
 }
 
 void start_health_thread(const tl::engine& engine) {
-    if(!Constants::tree_rebuild) return;
+    if(!Constants::tree_rebuild)
+        return;
     ServerLocalCacheProvider::health_stop.store(false);
     g_health_thread = std::thread([&engine] {
         auto next_check = std::chrono::steady_clock::now() + std::chrono::seconds(Constants::health_check_interval_s);
         std::unique_lock<std::mutex> lock(g_health_mutex);
         while(!ServerLocalCacheProvider::health_stop.load()) {
             // Wake every second to publish reports promptly.
-            g_health_cv.wait_for(lock, std::chrono::seconds(1),
-                                 [] { return ServerLocalCacheProvider::health_stop.load(); });
-            if(ServerLocalCacheProvider::health_stop.load()) break;
+            g_health_cv.wait_for(
+            lock, std::chrono::seconds(1), [] { return ServerLocalCacheProvider::health_stop.load(); });
+            if(ServerLocalCacheProvider::health_stop.load())
+                break;
             lock.unlock();
             drain_failure_reports();
             if(Constants::health_check_interval_s > 0 && std::chrono::steady_clock::now() >= next_check) {
@@ -694,8 +704,8 @@ static bool start_thallium_engine() {
         // (tests/test_tree_view.cpp proves the equivalence).
         ServerLocalCacheProvider::tree_state.init(ServerLocalCacheProvider::node_address_data, my_addr, Constants::trees);
         LOG(INFO) << "tree view: " << ServerLocalCacheProvider::describe(*ServerLocalCacheProvider::tree_state.current())
-                  << " tree_rebuild=" << Constants::tree_rebuild << " health_check_interval_s="
-                  << Constants::health_check_interval_s << std::endl;
+                  << " tree_rebuild=" << Constants::tree_rebuild
+                  << " health_check_interval_s=" << Constants::health_check_interval_s << std::endl;
         if(Node::parent_addr.has_value()) {
             // Resolve the parent once, here, under the startup watchdog (the
             // only place an untimed tl::engine::lookup is acceptable for the
@@ -704,9 +714,8 @@ static bool start_thallium_engine() {
             startup_phase("parent_endpoint_resolution", CopperStartup::PhaseState::begin, Node::parent_addr.value());
             try {
                 ServerLocalCacheProvider::startup_parent_addr = Node::parent_addr.value();
-                ServerLocalCacheProvider::peer_endpoints.insert(
-                    Node::parent_addr.value(),
-                    std::make_unique<tl::endpoint>(server_engine->lookup(Node::parent_addr.value())));
+                ServerLocalCacheProvider::peer_endpoints.insert(Node::parent_addr.value(),
+                std::make_unique<tl::endpoint>(server_engine->lookup(Node::parent_addr.value())));
             } catch(const std::exception& e) {
                 startup_phase("parent_endpoint_resolution", CopperStartup::PhaseState::failed, e.what());
                 LOG(FATAL) << "failed to resolve parent endpoint " << Node::parent_addr.value() << ": " << e.what()
@@ -809,7 +818,7 @@ static void cu_fuse_destroy(void* private_data) {
     // the endpoint is leaked rather than freed under a running handler.
     stop_health_thread();
     if(!ServerLocalCacheProvider::peer_endpoints.close(std::chrono::milliseconds(
-           std::max(Constants::parent_ready_timeout_ms, 2 * Constants::health_probe_timeout_ms) + 5000))) {
+       std::max(Constants::parent_ready_timeout_ms, 2 * Constants::health_probe_timeout_ms) + 5000))) {
         LOG(WARNING) << "peer endpoints still in use at shutdown; leaked instead of freed" << std::endl;
     }
     engine->finalize();
@@ -989,6 +998,8 @@ int CuFuse::cu_hello_main(int argc, char* argv[]) {
     g_startup_telemetry = std::make_unique<CopperStartup::StartupTelemetry>(
         Constants::logs_dir() + "/" + Constants::get_output_filename("startup.jsonl"),
         Constants::my_hostname, static_cast<long long>(getpid()));
+    CopperStartup::install_fatal_signal_record(Constants::logs_dir() + "/" + Constants::get_output_filename("fatal.log"),
+    Constants::my_hostname, static_cast<long>(getpid()));
     startup_phase("arguments_and_paths", CopperStartup::PhaseState::complete,
                   "telemetry initialized before engine construction");
 

@@ -50,20 +50,45 @@ printf 'node-b: COPPER_READY mount=ok rpc=ok path=ok profile=ok\\n'
         self.rpc_probe = self.fakebin / "cu_fuse_probe"
         self._write_executable(self.rpc_probe, "#!/bin/bash\nexit 0\n")
         return subprocess.run(
-            [str(TOOL), "--hostfile", str(self.hostfile), "--mount", "/mnt/copper",
-             "--rpc-probe-helper", str(self.rpc_probe), "--network-type", "cxi://cxi7:1",
-             "--provider-id", "0", "--address-book", "/logs/address-book.txt",
-             "--timeout", "1", "--backoff", "0", "--manifest", str(self.manifest), *extra],
-            env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=10,
+            [
+                str(TOOL),
+                "--hostfile",
+                str(self.hostfile),
+                "--mount",
+                "/mnt/copper",
+                "--rpc-probe-helper",
+                str(self.rpc_probe),
+                "--network-type",
+                "cxi://cxi7:1",
+                "--provider-id",
+                "0",
+                "--address-book",
+                "/logs/address-book.txt",
+                "--timeout",
+                "1",
+                "--backoff",
+                "0",
+                "--manifest",
+                str(self.manifest),
+                *extra,
+            ],
+            env=env,
+            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            timeout=10,
         )
 
     def test_probe_sweep_uses_requested_fanout_and_records_timing(self):
         args_log = self.work / "clush-args"
-        self._write_executable(self.fakebin / "clush", f"""#!/bin/bash
+        self._write_executable(
+            self.fakebin / "clush",
+            f"""#!/bin/bash
 printf '%s\\n' "$*" > {args_log!s}
 printf 'node-a: COPPER_READY mount=ok rpc=ok path=ok profile=ok\\n'
 printf 'node-b: COPPER_READY mount=ok rpc=ok path=ok profile=ok\\n'
-""")
+""",
+        )
         result = self.run_tool("--fanout", "512")
         self.assertEqual(result.returncode, 0, result.stdout)
         self.assertTrue(args_log.read_text().startswith("-f 512 --hostfile"), args_log.read_text())
@@ -73,38 +98,81 @@ printf 'node-b: COPPER_READY mount=ok rpc=ok path=ok profile=ok\\n'
 
     def test_registration_index_keeps_hyphenated_hostnames_distinct(self):
         self.hostfile.write_text("x1-a\nx1-ab\n")
-        logs = self.work / "logs"; logs.mkdir()
+        logs = self.work / "logs"
+        logs.mkdir()
         (logs / "x1-a-11-output.log").write_text("provider registration completed after 100 us\n")
         (logs / "x1-ab-12-output.log").write_text("provider registration completed after 300 us\n")
-        self._write_executable(self.fakebin / "clush", """#!/bin/bash
+        self._write_executable(
+            self.fakebin / "clush",
+            """#!/bin/bash
 printf 'x1-a: COPPER_READY mount=ok rpc=ok path=ok profile=ok\\n'
 printf 'x1-ab: COPPER_READY mount=ok rpc=ok path=ok profile=ok\\n'
-""")
+""",
+        )
         result = self.run_tool("--registration-dir", str(logs))
         self.assertEqual(result.returncode, 0, result.stdout)
         nodes = json.loads(self.manifest.read_text())["nodes"]
         self.assertEqual((nodes["x1-a"]["registration_us"], nodes["x1-ab"]["registration_us"]), (100, 300))
 
     def test_daemon_reported_startup_failure_stops_waiting(self):
-        self._write_executable(self.fakebin / "clush", """#!/bin/bash
+        self._write_executable(
+            self.fakebin / "clush",
+            """#!/bin/bash
 printf 'node-a: COPPER_READY mount=ok rpc=ok path=ok profile=ok\\n'
 printf 'node-b: COPPER_NOT_READY mount=missing rpc=missing path=skip profile=skip\\n'
 exit 1
-""")
-        logs = self.work / "logs"; logs.mkdir()
+""",
+        )
+        logs = self.work / "logs"
+        logs.mkdir()
         (logs / "node-b-7-startup.jsonl").write_text(
-            json.dumps({"host": "node-b", "phase": "address_parse_tree", "state": "failed",
-                        "detail": "engine address not in address book"}) + "\n")
+            json.dumps(
+                {
+                    "host": "node-b",
+                    "phase": "address_parse_tree",
+                    "state": "failed",
+                    "detail": "engine address not in address book",
+                }
+            )
+            + "\n"
+        )
         import time
+
         started = time.monotonic()
-        env = os.environ.copy(); env["PATH"] = f"{self.fakebin}:{env['PATH']}"
-        probe = self.fakebin / "cu_fuse_probe"; self._write_executable(probe, "#!/bin/bash\nexit 0\n")
+        env = os.environ.copy()
+        env["PATH"] = f"{self.fakebin}:{env['PATH']}"
+        probe = self.fakebin / "cu_fuse_probe"
+        self._write_executable(probe, "#!/bin/bash\nexit 0\n")
         result = subprocess.run(
-            [str(TOOL), "--hostfile", str(self.hostfile), "--mount", "/mnt/copper",
-             "--rpc-probe-helper", str(probe), "--network-type", "cxi://cxi0", "--provider-id", "0",
-             "--address-book", "/logs/a.txt", "--timeout", "30", "--backoff", "1",
-             "--manifest", str(self.manifest), "--registration-dir", str(logs)],
-            env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=20)
+            [
+                str(TOOL),
+                "--hostfile",
+                str(self.hostfile),
+                "--mount",
+                "/mnt/copper",
+                "--rpc-probe-helper",
+                str(probe),
+                "--network-type",
+                "cxi://cxi0",
+                "--provider-id",
+                "0",
+                "--address-book",
+                "/logs/a.txt",
+                "--timeout",
+                "30",
+                "--backoff",
+                "1",
+                "--manifest",
+                str(self.manifest),
+                "--registration-dir",
+                str(logs),
+            ],
+            env=env,
+            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            timeout=20,
+        )
         self.assertEqual(result.returncode, 1, result.stdout)
         self.assertLess(time.monotonic() - started, 10)
         self.assertIn("daemon startup failed on node-b: address_parse_tree", result.stdout)
@@ -124,11 +192,14 @@ exit 1
         self.assertEqual(data["probe_path"], "/mnt/copper/pkg/module.py")
 
     def test_never_ready_times_out_and_records_failed_node(self):
-        self._write_executable(self.fakebin / "clush", """#!/bin/bash
+        self._write_executable(
+            self.fakebin / "clush",
+            """#!/bin/bash
 printf 'node-a: COPPER_READY mount=ok rpc=ok path=ok profile=ok\n'
 printf 'node-b: COPPER_NOT_READY mount=missing rpc=missing path=skip profile=skip\n'
 exit 1
-""")
+""",
+        )
         result = self.run_tool()
         self.assertNotEqual(result.returncode, 0, result.stdout)
         data = json.loads(self.manifest.read_text())
@@ -139,37 +210,267 @@ exit 1
         result = self.run_tool()
         self.assertEqual(result.returncode, 0, result.stdout)
         data = json.loads(self.manifest.read_text())
-        self.assertEqual(data["counts"], {
-            "expected": 2,
-            "mounted": 2,
-            "path_ready": 2,
-            "profile_ready": 2,
-            "registered": 0,
-            "rpc_ready": 2,
-        })
+        self.assertEqual(
+            data["counts"],
+            {
+                "expected": 2,
+                "mounted": 2,
+                "path_ready": 2,
+                "profile_ready": 2,
+                "registered": 0,
+                "rpc_ready": 2,
+            },
+        )
 
     def test_partial_profiles_fail_closed(self):
-        self._write_executable(self.fakebin / "clush", """#!/bin/bash
+        self._write_executable(
+            self.fakebin / "clush",
+            """#!/bin/bash
 printf 'node-a: COPPER_READY mount=ok rpc=ok path=ok profile=ok\n'
 printf 'node-b: COPPER_NOT_READY mount=ok rpc=ok path=ok profile=missing\n'
 exit 1
-""")
+""",
+        )
         result = self.run_tool("--profile-glob", "/logs/*-profile.csv")
         self.assertNotEqual(result.returncode, 0, result.stdout)
         self.assertEqual(json.loads(self.manifest.read_text())["nodes"]["node-b"]["profile"], "missing")
 
     def test_dead_daemon_fails_even_when_mount_exists(self):
-        self._write_executable(self.fakebin / "clush", """#!/bin/bash
+        self._write_executable(
+            self.fakebin / "clush",
+            """#!/bin/bash
 printf 'node-a: COPPER_READY mount=ok rpc=ok path=ok profile=ok\n'
 printf 'node-b: COPPER_NOT_READY mount=ok rpc=missing path=ok profile=ok\n'
 exit 1
-""")
+""",
+        )
         result = self.run_tool()
         self.assertNotEqual(result.returncode, 0, result.stdout)
         data = json.loads(self.manifest.read_text())
         self.assertEqual(data["counts"]["mounted"], 2)
         self.assertEqual(data["counts"]["rpc_ready"], 1)
         self.assertEqual(data["nodes"]["node-b"]["rpc"], "missing")
+
+    def _run_slow(self, timeout="30", backoff="1", *extra):
+        import time
+
+        env = os.environ.copy()
+        env["PATH"] = f"{self.fakebin}:{env['PATH']}"
+        probe = self.fakebin / "cu_fuse_probe"
+        self._write_executable(probe, "#!/bin/bash\nexit 0\n")
+        started = time.monotonic()
+        result = subprocess.run(
+            [
+                str(TOOL),
+                "--hostfile",
+                str(self.hostfile),
+                "--mount",
+                "/mnt/copper",
+                "--rpc-probe-helper",
+                str(probe),
+                "--network-type",
+                "cxi://cxi0",
+                "--provider-id",
+                "0",
+                "--address-book",
+                "/logs/a.txt",
+                "--timeout",
+                timeout,
+                "--backoff",
+                backoff,
+                "--manifest",
+                str(self.manifest),
+                *extra,
+            ],
+            env=env,
+            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            timeout=40,
+        )
+        return result, time.monotonic() - started
+
+    def test_vanished_daemon_stops_waiting_after_two_sweeps(self):
+        # 9214016: mount still present, but no cu_fuse process and no RPC answer.
+        self._write_executable(
+            self.fakebin / "clush",
+            """#!/bin/bash
+printf 'node-a: COPPER_READY mount=ok rpc=ok path=ok profile=ok proc=ok\\n'
+printf 'node-b: COPPER_NOT_READY mount=ok rpc=missing path=missing profile=ok proc=missing\\n'
+exit 1
+""",
+        )
+        result, elapsed = self._run_slow()
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn("daemon gone on node-b", result.stdout)
+        self.assertLess(elapsed, 10, "must not wait out the 30 s timeout")
+        self.assertEqual(result.stdout.count("readiness attempt="), 2)
+        node = json.loads(self.manifest.read_text())["nodes"]["node-b"]
+        self.assertIn("daemon_gone", node)
+        self.assertEqual(node["proc"], "missing")
+
+    def test_live_but_slow_daemon_is_not_declared_gone(self):
+        # process alive, RPC not answering yet: slow, keep polling to the deadline
+        self._write_executable(
+            self.fakebin / "clush",
+            """#!/bin/bash
+printf 'node-a: COPPER_READY mount=ok rpc=ok path=ok profile=ok proc=ok\\n'
+printf 'node-b: COPPER_NOT_READY mount=ok rpc=missing path=missing profile=ok proc=ok\\n'
+exit 1
+""",
+        )
+        result, elapsed = self._run_slow(timeout="3", backoff="0.5")
+        self.assertNotIn("daemon gone", result.stdout)
+        self.assertGreaterEqual(elapsed, 3)
+        self.assertNotIn("daemon_gone", json.loads(self.manifest.read_text())["nodes"]["node-b"])
+
+    def test_child_of_dead_node_does_not_hold_the_wait(self):
+        # node-c answers RPC but its probe path hangs behind node-b's dead daemon:
+        # stop waiting once node-b is dead; the launcher re-checks node-c later.
+        self.hostfile.write_text("node-a\nnode-b\nnode-c\n")
+        self._write_executable(
+            self.fakebin / "clush",
+            """#!/bin/bash
+printf 'node-a: COPPER_READY mount=ok rpc=ok path=ok profile=ok proc=ok\\n'
+printf 'node-b: COPPER_NOT_READY mount=ok rpc=missing path=missing profile=ok proc=missing\\n'
+printf 'node-c: COPPER_NOT_READY mount=ok rpc=ok path=missing profile=ok proc=ok\\n'
+exit 1
+""",
+        )
+        result, elapsed = self._run_slow()
+        self.assertLess(elapsed, 10)
+        nodes = json.loads(self.manifest.read_text())["nodes"]
+        self.assertIn("daemon_gone", nodes["node-b"])
+        self.assertNotIn("daemon_gone", nodes["node-c"])
+
+    def test_live_daemon_silent_past_hang_timeout_is_declared_hung(self):
+        self._write_executable(
+            self.fakebin / "clush",
+            """#!/bin/bash
+printf 'node-a: COPPER_READY mount=ok rpc=ok path=ok profile=ok proc=ok\\n'
+printf 'node-b: COPPER_NOT_READY mount=ok rpc=missing path=missing profile=ok proc=ok\\n'
+exit 1
+""",
+        )
+        result, elapsed = self._run_slow("30", "0.5", "--hang-timeout", "2")
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn("daemon hung on node-b", result.stdout)
+        self.assertLess(elapsed, 10, "must stop at the hang timeout, not the 30 s readiness timeout")
+        self.assertIn("hung", json.loads(self.manifest.read_text())["nodes"]["node-b"])
+
+    def test_host_with_no_result_line_is_declared_no_answer(self):
+        # node-b's ssh/shell hangs: clush -u cuts it off and it prints nothing
+        args_log = self.work / "clush-args"
+        self._write_executable(
+            self.fakebin / "clush",
+            f"""#!/bin/bash
+printf '%s\\n' "$*" > {args_log!s}
+printf 'node-a: COPPER_READY mount=ok rpc=ok path=ok profile=ok proc=ok\\n'
+exit 1
+""",
+        )
+        result, elapsed = self._run_slow("30", "0.5")
+        self.assertIn("host not answering node-b", result.stdout)
+        self.assertLess(elapsed, 10)
+        self.assertIn("no_answer", json.loads(self.manifest.read_text())["nodes"]["node-b"])
+        self.assertRegex(args_log.read_text(), r" -t 30 -u [0-9]+ ")
+
+    def test_vanished_daemon_reports_fatal_signal_record(self):
+        self._write_executable(
+            self.fakebin / "clush",
+            """#!/bin/bash
+printf 'node-a: COPPER_READY mount=ok rpc=ok path=ok profile=ok proc=ok\\n'
+printf 'node-b: COPPER_NOT_READY mount=ok rpc=missing path=missing profile=ok proc=missing\\n'
+exit 1
+""",
+        )
+        logs = self.work / "logs"
+        logs.mkdir()
+        (logs / "node-b-77-fatal.log").write_text("COPPER_FATAL_SIGNAL signal=11 (SIGSEGV) pid=77 phase=mercury_init\n")
+        result, _ = self._run_slow("30", "0.5", "--registration-dir", str(logs))
+        self.assertIn("daemon gone on node-b: no cu_fuse process", result.stdout)
+        self.assertIn("COPPER_FATAL_SIGNAL signal=11 (SIGSEGV)", result.stdout)
+
+    def test_rpc_probe_helper_is_time_bounded(self):
+        import importlib.machinery
+        import importlib.util
+        import time
+
+        loader = importlib.machinery.SourceFileLoader("csc2", str(TOOL))
+        spec = importlib.util.spec_from_loader("csc2", loader)
+        csc = importlib.util.module_from_spec(spec)
+        loader.exec_module(csc)
+        hang = self.fakebin / "hang_probe"
+        self._write_executable(hang, "#!/bin/bash\nsleep 60\n")
+        cmd = csc.remote_probe("/nonexistent-mnt", str(hang), "cxi://cxi0", 0, "/dev/null", "", "", 1, 1)
+        t = time.monotonic()
+        out = subprocess.run(cmd, shell=True, text=True, capture_output=True, timeout=20).stdout
+        self.assertLess(time.monotonic() - t, 6, out)
+        self.assertIn("rpc=missing", out)
+
+    def test_mount_check_never_stats_the_mount(self):
+        # Below a dead startup parent a stat of the FUSE root blocks. The probe must
+        # read the mount table only, so a hanging mountpoint/findmnt/stat cannot stop
+        # it from printing a result line (jobs 9232966/68/69 dropped whole subtrees).
+        import time
+        import importlib.machinery
+        import importlib.util
+
+        loader = importlib.machinery.SourceFileLoader("csc3", str(TOOL))
+        spec = importlib.util.spec_from_loader("csc3", loader)
+        csc = importlib.util.module_from_spec(spec)
+        loader.exec_module(csc)
+        for tool in ("mountpoint", "findmnt", "stat"):
+            self._write_executable(self.fakebin / tool, "#!/bin/bash\nsleep 30\n")
+        probe = self.fakebin / "cu_fuse_probe"
+        self._write_executable(probe, "#!/bin/bash\nexit 0\n")
+        env = os.environ.copy()
+        env["PATH"] = f"{self.fakebin}:{env['PATH']}"
+        with open("/proc/self/mounts") as mounts:
+            mounted = next(m.split()[1] for m in mounts if m.split()[1] != "/")
+        for mnt, want in ((mounted, "mount=ok"), ("/nonexistent-copper-mnt", "mount=missing")):
+            cmd = csc.remote_probe(mnt, str(probe), "cxi://cxi0", 0, "/dev/null", "", "", 1, 1)
+            t = time.monotonic()
+            out = subprocess.run(cmd, shell=True, env=env, text=True, capture_output=True, timeout=20).stdout
+            self.assertLess(time.monotonic() - t, 5, out)
+            self.assertIn(want, out)
+
+    def test_path_probe_is_bounded_and_not_duplicated(self):
+        # Real remote script against a path that blocks: the sweep returns within
+        # --path-timeout and a second sweep does not start a second probe.
+        import time
+        import importlib.machinery
+        import importlib.util
+
+        loader = importlib.machinery.SourceFileLoader("csc", str(TOOL))
+        spec = importlib.util.spec_from_loader("csc", loader)
+        csc = importlib.util.module_from_spec(spec)
+        loader.exec_module(csc)
+        fifo_dir = self.work / "mnt"
+        fifo_dir.mkdir()
+        fifo = fifo_dir / "probe"
+        os.mkfifo(fifo)  # stat on a FIFO does not block, so emulate a hung lookup with a stat shim
+        shim = self.fakebin / "stat"
+        # stays a bash process with argv "... stat -- <probe>", like a real stat blocked in a FUSE lookup
+        self._write_executable(shim, "#!/bin/bash\nfor i in $(seq 300); do sleep 0.1; done\n")
+        probe = self.fakebin / "cu_fuse_probe"
+        self._write_executable(probe, "#!/bin/bash\nexit 0\n")
+        cmd = csc.remote_probe(str(fifo_dir), str(probe), "cxi://cxi0", 0, "/dev/null", str(fifo), "", 1)
+        env = os.environ.copy()
+        env["PATH"] = f"{self.fakebin}:{env['PATH']}"
+        pat = f"{shim} -- {fifo}"
+        try:
+            for _ in range(2):
+                t = time.monotonic()
+                out = subprocess.run(cmd, shell=True, env=env, text=True, capture_output=True, timeout=10).stdout
+                self.assertLess(time.monotonic() - t, 4, out)
+                self.assertIn("path=missing", out)
+            n = subprocess.run(
+                ["pgrep", "-u", str(os.getuid()), "-f", pat], capture_output=True, text=True
+            ).stdout.split()
+            self.assertEqual(len(n), 1, n)
+        finally:
+            subprocess.run(["pkill", "-u", str(os.getuid()), "-f", pat])
 
     def test_stale_registration_log_is_telemetry_not_readiness_evidence(self):
         logs = self.work / "logs"

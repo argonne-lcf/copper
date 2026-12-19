@@ -30,27 +30,69 @@ def unique_hosts(path):
     return hosts
 
 
-def remote_probe(mount, rpc_probe_helper, network_type, provider_id, address_book, probe_path, profile_glob):
+def remote_probe(
+    mount,
+    rpc_probe_helper,
+    network_type,
+    provider_id,
+    address_book,
+    probe_path,
+    profile_glob,
+    path_timeout=10,
+    rpc_timeout=10,
+):
     # Positional parameters keep user values out of shell syntax.
+    # The path probe goes through the Copper tree. A node whose startup parent
+    # died blocks in the kernel until the daemon answers (up to
+    # -parent_ready_timeout_ms), and a FUSE request already handed to the
+    # daemon cannot be killed. So the probe runs in the background with all fds
+    # detached; the sweep waits at most path_timeout for it and reports
+    # path=missing otherwise. A probe still pending from an earlier sweep is
+    # not duplicated (pidfile), so sweeps never pile up blocked lookups.
     script = (
-        'mount=$1; rpc_helper=$2; network=$3; provider=$4; address_book=$5; probe=$6; profile=$7; '
-        'if command -v mountpoint >/dev/null 2>&1; then mountpoint -q "$mount"; '
-        'elif command -v findmnt >/dev/null 2>&1; then findmnt --mountpoint "$mount" >/dev/null 2>&1; '
-        'else grep -Fqs -- " $mount " /proc/mounts; fi; mount_rc=$?; '
-        'host=$(hostname -s); "$rpc_helper" "$network" "$provider" "$address_book" "$host" >/dev/null 2>&1; rpc_rc=$?; '
-        'path_rc=0; [ -z "$probe" ] || test -e "$probe" || path_rc=$?; '
+        'mount=$1; rpc_helper=$2; network=$3; provider=$4; address_book=$5; probe=$6; profile=$7; ptmo=$8; rpto=${9:-10}; '
+        # Mount presence comes from the kernel mount table only, never a stat of the
+        # mount: mountpoint/findmnt stat the FUSE root, which blocks in the daemon's
+        # parent wait on every node below a dead startup parent. The probe then printed
+        # nothing, the sweep bound cut it off and the whole subtree was dropped as
+        # no_answer (jobs 9232966/68/69: 7, 63, 63 healthy descendants dropped).
+        # (COPPER_MOUNT_TABLE only lets tests supply a fake table; the kernel writes a
+        # space in a mount path as \040.)
+        'mtab=${COPPER_MOUNT_TABLE:-/proc/self/mounts}; m_esc=${mount// /\\\\040}; '
+        'grep -Fqs -- " $m_esc " "$mtab"; mount_rc=$?; '
+        'host=$(hostname -s); timeout -k 2 "$rpto" "$rpc_helper" "$network" "$provider" "$address_book" "$host" >/dev/null 2>&1; rpc_rc=$?; '
+        'path_rc=0; if [ -n "$probe" ]; then '
+        'pf=/tmp/.copper-path-probe-$(id -u)-$(printf %s "$mount" | cksum | cut -d" " -f1).pid; op=$(cat "$pf" 2>/dev/null); '
+        'if [ -n "$op" ] && tr "\\0" "\\n" < /proc/$op/cmdline 2>/dev/null | grep -qxF -- "$probe"; then path_rc=124; '
+        'else stat -- "$probe" </dev/null >/dev/null 2>&1 & tp=$!; echo $tp > "$pf"; n=0; '
+        'while kill -0 $tp 2>/dev/null && [ $n -lt $((ptmo * 10)) ]; do sleep 0.1; n=$((n + 1)); done; '
+        'if kill -0 $tp 2>/dev/null; then path_rc=124; else wait $tp; path_rc=$?; rm -f "$pf"; fi; fi; fi; '
         'profile_rc=0; if [ -n "$profile" ]; then compgen -G "$profile" >/dev/null || profile_rc=$?; fi; '
+        # proc: is a cu_fuse process serving this exact mount still alive? Informational
+        # (not part of READY); a daemon with no process and no RPC answer is dead.
+        'proc_rc=1; for p in $(pgrep -u "$(id -u)" -x cu_fuse 2>/dev/null); do '
+        'tr "\\0" "\\n" < /proc/$p/cmdline 2>/dev/null | grep -qxF -- "$mount" && { proc_rc=0; break; }; done; '
         'if [ "$mount_rc" -eq 0 ] && [ "$rpc_rc" -eq 0 ] && [ "$path_rc" -eq 0 ] && [ "$profile_rc" -eq 0 ]; then status=READY; else status=NOT_READY; fi; '
-        'printf "COPPER_%s mount=%s rpc=%s path=%s profile=%s\\n" "$status" '
+        'printf "COPPER_%s mount=%s rpc=%s path=%s profile=%s proc=%s\\n" "$status" '
         '"$([ "$mount_rc" -eq 0 ] && echo ok || echo missing)" '
         '"$([ "$rpc_rc" -eq 0 ] && echo ok || echo missing)" '
         '"$([ "$path_rc" -eq 0 ] && echo ok || echo missing)" '
-        '"$([ "$profile_rc" -eq 0 ] && echo ok || echo missing)"'
+        '"$([ "$profile_rc" -eq 0 ] && echo ok || echo missing)" '
+        '"$([ "$proc_rc" -eq 0 ] && echo ok || echo missing)"'
     )
-    return "bash -c {} bash {} {} {} {} {} {} {}".format(
-        shlex.quote(script), shlex.quote(mount), shlex.quote(rpc_probe_helper),
-        shlex.quote(network_type), shlex.quote(str(provider_id)), shlex.quote(address_book),
-        shlex.quote(probe_path or ""), shlex.quote(profile_glob or "")
+    # The readiness RPC is bounded too (rpc_timeout): an untimed probe against a
+    # hung or vanished daemon blocked a whole sweep for ~250 s at 16-1024 nodes.
+    return "bash -c {} bash {} {} {} {} {} {} {} {} {}".format(
+        shlex.quote(script),
+        shlex.quote(mount),
+        shlex.quote(rpc_probe_helper),
+        shlex.quote(network_type),
+        shlex.quote(str(provider_id)),
+        shlex.quote(address_book),
+        shlex.quote(probe_path or ""),
+        shlex.quote(profile_glob or ""),
+        shlex.quote(str(max(1, math.ceil(path_timeout)))),
+        shlex.quote(str(max(1, math.ceil(rpc_timeout)))),
     )
 
 
@@ -66,7 +108,7 @@ def parse_results(output, expected):
         host, state, fields_text = match.groups()
         host = host.split(".", 1)[0]
         fields = dict(FIELD_RE.findall(fields_text))
-        if host not in expected or set(fields) != {"mount", "rpc", "path", "profile"}:
+        if host not in expected or set(fields) - {"proc"} != {"mount", "rpc", "path", "profile"}:
             malformed.append(line)
             continue
         results[host] = {"ready": state == "READY", **fields}
@@ -142,8 +184,11 @@ def registration_data(directory, hosts, since_epoch=None, cache=None):
     if not values:
         return values, None
     ordered = sorted(values.values())
-    def q(frac): return ordered[min(len(ordered)-1, math.ceil(frac * len(ordered))-1)]
-    return values, {"p50": q(.50), "p95": q(.95), "p99": q(.99), "max": ordered[-1]}
+
+    def q(frac):
+        return ordered[min(len(ordered) - 1, math.ceil(frac * len(ordered)) - 1)]
+
+    return values, {"p50": q(0.50), "p95": q(0.95), "p99": q(0.99), "max": ordered[-1]}
 
 
 def failed_daemons(directory, hosts, since_epoch=None):
@@ -171,7 +216,27 @@ def failed_daemons(directory, hosts, since_epoch=None):
     return failed
 
 
-def main(argv=None):
+def fatal_reasons(directory, hosts, since_epoch=None):
+    """Hosts whose daemon left a fatal-signal record (cu_fuse writes HOST-*-fatal.log
+    from its SIGSEGV/SIGBUS/SIGABRT/SIGFPE/SIGILL handler)."""
+    out = {}
+    if not directory:
+        return out
+    for host, files in index_logs(directory, "-fatal.log", hosts).items():
+        for candidate in files:
+            try:
+                if since_epoch is not None and candidate.stat().st_mtime < since_epoch:
+                    continue
+                text = candidate.read_text(errors="replace").strip().splitlines()
+            except OSError:
+                continue
+            if text:
+                out[host] = text[-1][:200]
+                break
+    return out
+
+
+def parse_args(argv):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--hostfile", required=True)
     parser.add_argument("--mount", required=True)
@@ -181,82 +246,203 @@ def main(argv=None):
     parser.add_argument("--provider-id", type=int, required=True)
     parser.add_argument("--address-book", required=True)
     parser.add_argument("--profile-glob")
-    parser.add_argument("--registration-dir", help="optional telemetry directory containing current HOST*-output.log registration lines")
-    parser.add_argument("--registration-since-epoch", type=float, help="ignore registration telemetry files older than this Unix epoch")
+    parser.add_argument(
+        "--registration-dir", help="optional telemetry directory containing current HOST*-output.log registration lines"
+    )
+    parser.add_argument(
+        "--registration-since-epoch", type=float, help="ignore registration telemetry files older than this Unix epoch"
+    )
     parser.add_argument("--timeout", type=float, default=120.0)
     parser.add_argument("--backoff", type=float, default=2.0)
+    parser.add_argument(
+        "--path-timeout", type=float, default=10.0, help="per-sweep bound on the probe-path check through the mount (s)"
+    )
+    parser.add_argument(
+        "--rpc-timeout", type=float, default=10.0, help="per-sweep bound on the readiness RPC helper (s)"
+    )
+    parser.add_argument(
+        "--hang-timeout",
+        type=float,
+        default=120.0,
+        help="a daemon whose process is alive but that has not answered the readiness RPC "
+        "for this long is declared hung (s, 0 = never)",
+    )
+    parser.add_argument(
+        "--sweep-timeout",
+        type=float,
+        default=0.0,
+        help="bound on one whole clush sweep (s, 0 = path+rpc timeouts + 30)",
+    )
     parser.add_argument("--manifest", required=True)
-    parser.add_argument("--fanout", type=int, default=int(os.environ.get("COPPER_CLUSH_FANOUT", "256")),
-                        help="clush fanout for the probe sweep (Aurora system default is 64)")
+    parser.add_argument(
+        "--fanout",
+        type=int,
+        default=int(os.environ.get("COPPER_CLUSH_FANOUT", "256")),
+        help="clush fanout for the probe sweep (Aurora system default is 64)",
+    )
     args = parser.parse_args(argv)
-    if args.timeout < 0 or args.backoff < 0 or args.provider_id < 0 or args.provider_id > 65535:
-        parser.error("timeout/backoff must be non-negative and provider-id must be 0-65535")
+    non_negative = (args.timeout, args.backoff, args.hang_timeout, args.sweep_timeout)
+    if min(non_negative) < 0 or not 0 <= args.provider_id <= 65535 or args.path_timeout <= 0 or args.rpc_timeout <= 0:
+        parser.error(
+            "timeout/backoff/hang-timeout must be non-negative, path/rpc-timeout positive and provider-id 0-65535"
+        )
     if not os.access(args.rpc_probe_helper, os.X_OK):
         parser.error("rpc-probe-helper must exist and be executable")
-    try:
-        hosts = unique_hosts(args.hostfile)
-    except (OSError, ValueError) as exc:
-        print(f"copper-scale-check: {exc}", file=sys.stderr)
-        return 2
-    deadline = time.monotonic() + args.timeout
-    attempt = 0
-    results = {}
-    malformed = []
-    registration_cache = {}
-    timings = []
-    while True:
-        attempt += 1
-        t_probe = time.monotonic()
-        completed = subprocess.run(
-            ["clush", "-f", str(max(1, args.fanout)), "--hostfile", args.hostfile,
-             remote_probe(args.mount, args.rpc_probe_helper, args.network_type, args.provider_id,
-                          args.address_book, args.probe_path, args.profile_glob)],
-            universal_newlines=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, check=False,
-        )
-        t_parse = time.monotonic()
-        results, malformed = parse_results(completed.stdout, set(hosts))
-        t_reg = time.monotonic()
-        registrations, quantiles = registration_data(args.registration_dir, hosts, args.registration_since_epoch,
-                                                     registration_cache)
-        t_done = time.monotonic()
-        timings.append({"probe_sweep_s": round(t_parse - t_probe, 3), "parse_s": round(t_reg - t_parse, 3),
-                        "registration_telemetry_s": round(t_done - t_reg, 3)})
-        for host in hosts:
-            if host in results:
-                results[host]["registration_us"] = registrations.get(host)
-        ready = sorted(host for host in hosts if results.get(host, {}).get("ready"))
-        missing = sorted(set(hosts) - set(ready))
-        print(f"readiness attempt={attempt} ready={len(ready)}/{len(hosts)} missing={','.join(missing) or '-'}")
-        print("readiness timing attempt={} fanout={} probe_sweep_s={probe_sweep_s} parse_s={parse_s} "
-              "registration_telemetry_s={registration_telemetry_s}".format(attempt, args.fanout, **timings[-1]))
-        if malformed:
-            print("malformed readiness output: " + " | ".join(malformed), file=sys.stderr)
-            break
-        if not missing:
-            break
-        dead = failed_daemons(args.registration_dir, missing, args.registration_since_epoch)
-        if dead:
-            # A daemon that recorded a failed startup phase will never become
-            # ready; waiting out the full timeout only burns allocation time.
-            for host, reason in sorted(dead.items()):
-                print(f"daemon startup failed on {host}: {reason}")
-                results.setdefault(host, {"ready": False})["startup_failure"] = reason
-            break
+    return args
+
+
+def sweep_bound(args):
+    return args.sweep_timeout or (math.ceil(args.path_timeout) + math.ceil(args.rpc_timeout) + 30)
+
+
+def run_sweep(args):
+    """One clush probe sweep; returns its raw output."""
+    command = remote_probe(
+        args.mount,
+        args.rpc_probe_helper,
+        args.network_type,
+        args.provider_id,
+        args.address_book,
+        args.probe_path,
+        args.profile_glob,
+        args.path_timeout,
+        args.rpc_timeout,
+    )
+    completed = subprocess.run(
+        # -t/-u: a host whose ssh or shell hangs cannot hold the sweep; it simply
+        # produces no result line (counted by the silent streak).
+        [
+            "clush",
+            "-f",
+            str(max(1, args.fanout)),
+            "--hostfile",
+            args.hostfile,
+            "-t",
+            "30",
+            "-u",
+            str(int(sweep_bound(args))),
+            command,
+        ],
+        universal_newlines=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        check=False,
+    )
+    return completed.stdout
+
+
+class DeadHostClassifier:
+    """Decides which missing hosts will never become ready.
+
+    Every missing host is classified; nothing is allowed to hold the wait
+    forever. A host leaves the tree (launcher drop) when it is:
+      startup_failure: its journal records a failed phase;
+      daemon_gone:     no cu_fuse process and no RPC answer on 2 sweeps
+                       (reason names the fatal signal when the daemon left one;
+                       seen at 1024 nodes, job 9214016, where the daemon vanished
+                       inside Mercury init without logging anything);
+      hung:            process alive but no RPC answer for --hang-timeout;
+      no_answer:       no result line at all on 2 sweeps (host/ssh hung or
+                       unreachable: an unexplained host).
+    Hosts that are only slow keep being polled until the deadline.
+    """
+
+    STREAK = 2
+
+    def __init__(self, args):
+        self.args = args
+        self.gone_streak = {}  # consecutive sweeps with no daemon process and no RPC answer
+        self.silent_streak = {}  # consecutive sweeps with no result line at all
+        self.rpc_silent_since = {}  # first sweep of the current run of rpc=missing, proc=ok
+        self.dead = {}  # host -> (kind, reason)
+
+    def observe(self, missing, results, sweep_started):
+        for host in missing:
+            r = results.get(host)
+            self.silent_streak[host] = self.silent_streak.get(host, 0) + 1 if r is None else 0
+            r = r or {}
+            gone = r.get("proc") == "missing" and r.get("rpc") == "missing"
+            self.gone_streak[host] = self.gone_streak.get(host, 0) + 1 if gone else 0
+            if r.get("proc") == "ok" and r.get("rpc") == "missing":
+                self.rpc_silent_since.setdefault(host, sweep_started)
+            else:
+                self.rpc_silent_since.pop(host, None)
+
+    def _declare(self, host, kind, reason, label):
+        self.dead[host] = (kind, reason)
+        print(f"{label} {host}: {reason}")
+
+    def _verdict(self, host, fatal, now):
+        if self.gone_streak.get(host, 0) >= self.STREAK:
+            why = "no cu_fuse process for the mount and no RPC answer on 2 consecutive sweeps"
+            return (
+                "daemon_gone",
+                why + ("; " + fatal[host] if host in fatal else "; no fatal-signal record"),
+                "daemon gone on",
+            )
+        if self.silent_streak.get(host, 0) >= self.STREAK:
+            return (
+                "no_answer",
+                (
+                    "no readiness result from the host on 2 consecutive sweeps "
+                    f"(sweep bound {int(sweep_bound(self.args))} s)"
+                ),
+                "host not answering",
+            )
+        since = self.rpc_silent_since.get(host)
+        if self.args.hang_timeout and since is not None and now - since >= self.args.hang_timeout:
+            return (
+                "hung",
+                (
+                    "cu_fuse process alive but no readiness RPC answer for "
+                    f"{int(now - since)} s (hang timeout {int(self.args.hang_timeout)} s)"
+                ),
+                "daemon hung on",
+            )
+        return None
+
+    def classify(self, missing):
+        args = self.args
+        for host, reason in failed_daemons(args.registration_dir, missing, args.registration_since_epoch).items():
+            if host not in self.dead:
+                self._declare(host, "startup_failure", reason, "daemon startup failed on")
+        fatal = fatal_reasons(args.registration_dir, missing, args.registration_since_epoch)
         now = time.monotonic()
-        if now >= deadline:
-            break
-        time.sleep(min(args.backoff, max(0.0, deadline - now)))
+        for host in missing:
+            if host not in self.dead:
+                verdict = self._verdict(host, fatal, now)
+                if verdict:
+                    self._declare(host, *verdict)
+
+    def annotate(self, results):
+        for host, (kind, reason) in self.dead.items():
+            results.setdefault(host, {"ready": False})[kind] = reason
+
+    def only_dead_or_blocked(self, missing, results):
+        """True once every missing host is dead or blocked only behind a dead
+        ancestor (its own daemon answers RPC; its probe path cannot resolve while
+        the startup parent is gone). The launcher drops the dead hosts and
+        re-checks the rest on the rebuilt tree."""
+        return bool(self.dead) and all(
+            host in self.dead or results.get(host, {}).get("rpc") == "ok" for host in missing
+        )
+
+
+def build_manifest(args, hosts, results, malformed, attempt, timings, quantiles):
     success = not malformed and all(results.get(host, {}).get("ready") for host in hosts)
+
     def count_field(name, accepted=("ok",)):
         return sum(1 for host in hosts if results.get(host, {}).get(name) in accepted)
+
     registered = sum(1 for host in hosts if results.get(host, {}).get("registration_us") is not None)
-    payload = {
+    return success, {
         "status": "ready" if success else "failed",
         "expected_hosts": hosts,
         "mount": args.mount,
         "probe_path": args.probe_path,
         "profile_glob": args.profile_glob,
         "attempts": attempt,
+        "malformed": malformed,
         "fanout": args.fanout,
         "attempt_timings": timings,
         "registration_quantiles_us": quantiles,
@@ -270,6 +456,62 @@ def main(argv=None):
         },
         "nodes": {host: results.get(host, {"ready": False, "error": "missing result"}) for host in hosts},
     }
+
+
+def main(argv=None):
+    args = parse_args(argv)
+    try:
+        hosts = unique_hosts(args.hostfile)
+    except (OSError, ValueError) as exc:
+        print(f"copper-scale-check: {exc}", file=sys.stderr)
+        return 2
+    deadline = time.monotonic() + args.timeout
+    attempt = 0
+    registration_cache = {}
+    timings = []
+    classifier = DeadHostClassifier(args)
+    while True:
+        attempt += 1
+        t_probe = time.monotonic()
+        output = run_sweep(args)
+        t_parse = time.monotonic()
+        results, malformed = parse_results(output, set(hosts))
+        t_reg = time.monotonic()
+        registrations, quantiles = registration_data(
+            args.registration_dir, hosts, args.registration_since_epoch, registration_cache
+        )
+        timings.append(
+            {
+                "probe_sweep_s": round(t_parse - t_probe, 3),
+                "parse_s": round(t_reg - t_parse, 3),
+                "registration_telemetry_s": round(time.monotonic() - t_reg, 3),
+            }
+        )
+        for host in hosts:
+            if host in results:
+                results[host]["registration_us"] = registrations.get(host)
+        ready = sorted(host for host in hosts if results.get(host, {}).get("ready"))
+        missing = sorted(set(hosts) - set(ready))
+        print(f"readiness attempt={attempt} ready={len(ready)}/{len(hosts)} missing={','.join(missing) or '-'}")
+        print(
+            "readiness timing attempt={} fanout={} probe_sweep_s={probe_sweep_s} parse_s={parse_s} "
+            "registration_telemetry_s={registration_telemetry_s}".format(attempt, args.fanout, **timings[-1])
+        )
+        if malformed:
+            print("malformed readiness output: " + " | ".join(malformed), file=sys.stderr)
+            break
+        if not missing:
+            break
+        classifier.observe(missing, results, t_probe)
+        classifier.classify(missing)
+        classifier.annotate(results)
+        if classifier.only_dead_or_blocked(missing, results):
+            break
+        now = time.monotonic()
+        if now >= deadline:
+            break
+        time.sleep(min(args.backoff, max(0.0, deadline - now)))
+    success, payload = build_manifest(args, hosts, results, malformed, attempt, timings, quantiles)
     atomic_json(args.manifest, payload)
     return 0 if success else 1
 

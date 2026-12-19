@@ -120,6 +120,19 @@ bool ensure_parent_provider_ready(const tl::engine& engine,
                                      << "failing path " << path_string << " via parent " << parent_addr
                                      << " without a new wait" << std::endl;
     };
+    // A membership update (launcher dropped daemons that never became ready)
+    // can remove this parent while we wait for it: stop waiting at once and let
+    // the caller retry on the rebuilt tree instead of burning the whole budget.
+    hooks.abandon = [&]() {
+        const auto snap = ServerLocalCacheProvider::tree_state.current();
+        return !snap->view.parent() || *snap->view.parent() != parent_addr;
+    };
+    hooks.on_abandon = [&]() {
+        LOG(WARNING, RPC_METADATA_TAG)
+        << "stopped waiting for parent " << parent_addr << " (path " << path_string
+        << "): it is no longer this node's parent in the current tree view: "
+        << ServerLocalCacheProvider::describe(*ServerLocalCacheProvider::tree_state.current()) << std::endl;
+    };
 
     ParentReadiness::Config config;
     config.timeout_ms = Constants::parent_ready_timeout_ms;
@@ -206,8 +219,7 @@ void note_first_successful_parent_rpc(const char* rpc_name, const std::string& p
 // failed over just for being slow.
 // ---------------------------------------------------------------------------
 long long tree_now_ms() {
-    return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch())
-        .count();
+    return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
 }
 
 std::unique_ptr<tl::endpoint> lookup_peer(const tl::engine& engine, const std::string& addr) {
@@ -222,14 +234,15 @@ bool probe_alive(const tl::endpoint& ep, const int timeout_ms, std::string* erro
         (void)static_cast<bool>(ServerLocalCacheProvider::rpc_is_ready.on(ph).timed(std::chrono::milliseconds(timeout_ms)));
         return true;
     } catch(const std::exception& ex) {
-        if(error) *error = ex.what();
+        if(error)
+            *error = ex.what();
         return false;
     }
 }
 
 bool probe_alive_twice(const tl::endpoint& ep, std::string* error) {
     return probe_alive(ep, Constants::health_probe_timeout_ms, error) ||
-           probe_alive(ep, Constants::health_probe_timeout_ms, error);
+    probe_alive(ep, Constants::health_probe_timeout_ms, error);
 }
 
 std::atomic<long> abandoned_forwards{0};
@@ -241,13 +254,13 @@ void abandon_forward(const tl::engine& engine, std::shared_ptr<tl::async_respons
     abandoned_forwards.fetch_add(1, std::memory_order_relaxed);
     try {
         engine.get_handler_pool().make_thread(
-            [response]() {
-                try {
-                    (void)response->wait();
-                } catch(...) {
-                }
-            },
-            tl::anonymous());
+        [response]() {
+            try {
+                (void)response->wait();
+            } catch(...) {
+            }
+        },
+        tl::anonymous());
     } catch(const std::exception& ex) {
         // Could not create the reaper: keep the response alive forever rather
         // than block this handler in ~async_response.
@@ -258,60 +271,96 @@ void abandon_forward(const tl::engine& engine, std::shared_ptr<tl::async_respons
 
 enum class ForwardResult { ok, parent_dead, timed_out, error };
 
+// What one forward is about: the RPC, its log tag and the request path.
+struct ForwardTarget {
+    const tl::engine& engine;
+    const tl::remote_procedure& rpc;
+    const char* rpc_name;
+    const char* tag;
+    const std::string& path_string;
+};
+
+// Only the startup parent goes through the startup readiness gate. Returns
+// ok when the forward may proceed, otherwise why it may not.
+ForwardResult wait_for_startup_parent(const ForwardTarget& t,
+const tl::endpoint& ep,
+const std::string& parent_addr,
+const long long ready_deadline_ms,
+std::string& reason) {
+    if(parent_addr != ServerLocalCacheProvider::startup_parent_addr)
+        return ForwardResult::ok;
+    if(ensure_parent_provider_ready(t.engine, ep, parent_addr, t.path_string, ready_deadline_ms))
+        return ForwardResult::ok;
+    const auto now_snap = ServerLocalCacheProvider::tree_state.current();
+    if(!now_snap->view.parent() || *now_snap->view.parent() != parent_addr) {
+        reason = "parent removed from the tree by a membership update while waiting for it";
+        return ForwardResult::parent_dead;
+    }
+    reason = "parent never became ready within " + std::to_string(Constants::parent_ready_timeout_ms) + " ms";
+    return Constants::tree_rebuild ? ForwardResult::parent_dead : ForwardResult::error;
+}
+
+// With tree rebuild on, polls the outstanding forward and probes the parent
+// every -forward_stall_probe_ms. Returns false (and abandons the response)
+// when the parent stops answering probes; a slow but live parent is waited on.
+bool await_forward_or_parent_death(const tl::engine& engine,
+const tl::endpoint& ep,
+std::shared_ptr<tl::async_response>& response,
+std::string& reason) {
+    if(!Constants::tree_rebuild)
+        return true;
+    long long next_probe = tree_now_ms() + Constants::forward_stall_probe_ms;
+    for(int attempt = 0; !response->received(); ++attempt) {
+        if(tree_now_ms() >= next_probe) {
+            std::string probe_error;
+            if(!probe_alive_twice(ep, &probe_error)) {
+                reason = "parent stopped answering liveness probes while a forward was outstanding (" + probe_error + ")";
+                abandon_forward(engine, std::move(response));
+                return false;
+            }
+            next_probe = tree_now_ms() + Constants::forward_stall_probe_ms;
+            attempt = 0;
+        }
+        storage_wait_step(engine, attempt);
+    }
+    return true;
+}
+
+// A forward failed with `failure`; if the parent also fails liveness probes
+// it is dead (failover), otherwise the original failure stands.
+ForwardResult classify_forward_failure(const tl::endpoint& ep, const ForwardResult failure, std::string& reason) {
+    std::string probe_error;
+    if(Constants::tree_rebuild && !probe_alive_twice(ep, &probe_error)) {
+        reason += "; parent not answering liveness probes (" + probe_error + ")";
+        return ForwardResult::parent_dead;
+    }
+    return failure;
+}
+
 template <typename Reply>
-ForwardResult forward_once(const tl::engine& engine, const tl::remote_procedure& rpc, const std::string& parent_addr,
-                           const std::string& path_string, const long long ready_deadline_ms, Reply& out,
-                           std::string& reason) {
+ForwardResult
+forward_once(const ForwardTarget& t, const std::string& parent_addr, const long long ready_deadline_ms, Reply& out, std::string& reason) {
     try {
         // Lease first: keeps every endpoint alive until all copies below are gone.
         EndpointCache<tl::endpoint>::Lease lease(ServerLocalCacheProvider::peer_endpoints);
-        const tl::endpoint& ep =
-            lease.get(parent_addr, [&engine](const std::string& a) { return lookup_peer(engine, a); });
-        if(parent_addr == ServerLocalCacheProvider::startup_parent_addr) {
-            if(!ensure_parent_provider_ready(engine, ep, parent_addr, path_string, ready_deadline_ms)) {
-                reason = "parent never became ready within " + std::to_string(Constants::parent_ready_timeout_ms) + " ms";
-                return Constants::tree_rebuild ? ForwardResult::parent_dead : ForwardResult::error;
-            }
-        }
+        const tl::endpoint& ep = lease.get(parent_addr, [&t](const std::string& a) { return lookup_peer(t.engine, a); });
+        const ForwardResult gate = wait_for_startup_parent(t, ep, parent_addr, ready_deadline_ms, reason);
+        if(gate != ForwardResult::ok)
+            return gate;
         const tl::provider_handle ph(ep, ServerLocalCacheProvider::provider_id);
         auto response = std::make_shared<tl::async_response>(
-            rpc.on(ph).timed_async(std::chrono::milliseconds(Constants::forward_rpc_timeout_ms), false, path_string));
-        if(Constants::tree_rebuild) {
-            long long next_probe = tree_now_ms() + Constants::forward_stall_probe_ms;
-            for(int attempt = 0; !response->received(); ++attempt) {
-                if(tree_now_ms() >= next_probe) {
-                    std::string probe_error;
-                    if(!probe_alive_twice(ep, &probe_error)) {
-                        reason = "parent stopped answering liveness probes while a forward was outstanding (" +
-                                 probe_error + ")";
-                        abandon_forward(engine, std::move(response));
-                        return ForwardResult::parent_dead;
-                    }
-                    next_probe = tree_now_ms() + Constants::forward_stall_probe_ms;
-                    attempt = 0;
-                }
-                storage_wait_step(engine, attempt);
-            }
-        }
+        t.rpc.on(ph).timed_async(std::chrono::milliseconds(Constants::forward_rpc_timeout_ms), false, t.path_string));
+        if(!await_forward_or_parent_death(t.engine, ep, response, reason))
+            return ForwardResult::parent_dead;
         try {
             out = response->wait();
             return ForwardResult::ok;
         } catch(const tl::timeout&) {
             reason = "forward timed out after " + std::to_string(Constants::forward_rpc_timeout_ms) + " ms";
-            std::string probe_error;
-            if(Constants::tree_rebuild && !probe_alive_twice(ep, &probe_error)) {
-                reason += "; parent not answering liveness probes (" + probe_error + ")";
-                return ForwardResult::parent_dead;
-            }
-            return ForwardResult::timed_out;
+            return classify_forward_failure(ep, ForwardResult::timed_out, reason);
         } catch(const std::exception& ex) {
             reason = std::string("forward failed: ") + ex.what();
-            std::string probe_error;
-            if(Constants::tree_rebuild && !probe_alive_twice(ep, &probe_error)) {
-                reason += "; parent not answering liveness probes (" + probe_error + ")";
-                return ForwardResult::parent_dead;
-            }
-            return ForwardResult::error;
+            return classify_forward_failure(ep, ForwardResult::error, reason);
         }
     } catch(const tl::timeout& ex) {
         reason = std::string("timeout: ") + ex.what();
@@ -323,57 +372,58 @@ ForwardResult forward_once(const tl::engine& engine, const tl::remote_procedure&
     }
 }
 
+// Logs a non-failover forward failure and returns the errno to reply with.
+int forward_failure_status(const ForwardTarget& t,
+const ForwardResult result,
+const std::string& parent,
+const CopperTree::Snapshot& snap,
+const std::string& reason) {
+    const int status = result == ForwardResult::timed_out ? -ETIMEDOUT : -EIO;
+    LOG(ERROR, t.tag)
+    << t.rpc_name << " for path " << t.path_string << " via parent " << ServerLocalCacheProvider::host_of(parent)
+    << " (" << parent << ") epoch=" << snap.epoch << ": " << reason << "; replying " << status << std::endl;
+    return status;
+}
+
 // Returns the parent's reply, a failure reply, or nullopt when no ancestor is
 // left and the caller should read the underlying filesystem itself.
 template <typename Reply, typename MakeFailure>
-std::optional<Reply> forward_with_failover(const tl::engine& engine, const tl::remote_procedure& rpc,
-                                           const char* rpc_name, const char* tag, const std::string& path_string,
-                                           std::shared_ptr<const CopperTree::Snapshot> snap, MakeFailure&& make_failure) {
+std::optional<Reply>
+forward_with_failover(const ForwardTarget& t, std::shared_ptr<const CopperTree::Snapshot> snap, MakeFailure&& make_failure) {
     const long long ready_deadline_ms = parent_ready_deadline_ms();
     const std::size_t max_hops = snap->view.members.size() + 1;
     for(std::size_t hop = 0; hop <= max_hops; ++hop) {
         if(snap->view.is_root()) {
             if(Constants::failover_direct_storage) {
                 ServerLocalCacheProvider::direct_storage_fallbacks.fetch_add(1, std::memory_order_relaxed);
-                LOG(WARNING, tag) << "no live ancestor left for path " << path_string << " ("
-                                  << ServerLocalCacheProvider::describe(*snap)
-                                  << "); reading the underlying filesystem directly" << std::endl;
+                LOG(WARNING, t.tag) << "no live ancestor left for path " << t.path_string << " ("
+                                    << ServerLocalCacheProvider::describe(*snap)
+                                    << "); reading the underlying filesystem directly" << std::endl;
                 return std::nullopt;
             }
-            LOG(ERROR, tag) << "no live ancestor left for path " << path_string << "; -failover_direct_storage 0, replying "
-                            << -EIO << std::endl;
+            LOG(ERROR, t.tag) << "no live ancestor left for path " << t.path_string
+                              << "; -failover_direct_storage 0, replying " << -EIO << std::endl;
             return make_failure(-EIO);
         }
         const std::string parent = *snap->view.parent();
         Reply reply{};
         std::string reason;
-        switch(forward_once(engine, rpc, parent, path_string, ready_deadline_ms, reply, reason)) {
-        case ForwardResult::ok:
+        const ForwardResult result = forward_once(t, parent, ready_deadline_ms, reply, reason);
+        if(result == ForwardResult::ok)
             return reply;
-        case ForwardResult::timed_out:
-            LOG(ERROR, tag) << rpc_name << " for path " << path_string << " via parent "
-                            << ServerLocalCacheProvider::host_of(parent) << " (" << parent << ") epoch=" << snap->epoch
-                            << ": " << reason << "; replying " << -ETIMEDOUT << std::endl;
-            return make_failure(-ETIMEDOUT);
-        case ForwardResult::error:
-            LOG(ERROR, tag) << rpc_name << " for path " << path_string << " via parent "
-                            << ServerLocalCacheProvider::host_of(parent) << " (" << parent << ") epoch=" << snap->epoch
-                            << ": " << reason << "; replying " << -EIO << std::endl;
-            return make_failure(-EIO);
-        case ForwardResult::parent_dead:
-            break;
-        }
+        if(result != ForwardResult::parent_dead)
+            return make_failure(forward_failure_status(t, result, parent, *snap, reason));
         ServerLocalCacheProvider::failovers.fetch_add(1, std::memory_order_relaxed);
-        ServerLocalCacheProvider::report_node_failure(parent, std::string(rpc_name) + " path " + path_string + ": " + reason,
-                                                      "forward");
+        ServerLocalCacheProvider::report_node_failure(
+        parent, std::string(t.rpc_name) + " path " + t.path_string + ": " + reason, "forward");
         auto next = ServerLocalCacheProvider::tree_state.current();
         if(next->generation == snap->generation || (next->view.parent() && *next->view.parent() == parent)) {
-            LOG(ERROR, tag) << rpc_name << " for path " << path_string << ": parent " << parent
-                            << " failed but the view did not change; replying " << -EHOSTUNREACH << std::endl;
+            LOG(ERROR, t.tag) << t.rpc_name << " for path " << t.path_string << ": parent " << parent
+                              << " failed but the view did not change; replying " << -EHOSTUNREACH << std::endl;
             return make_failure(-EHOSTUNREACH);
         }
-        LOG(WARNING, tag) << "retrying " << rpc_name << " for path " << path_string << " on rebuilt tree: "
-                          << ServerLocalCacheProvider::describe(*next) << std::endl;
+        LOG(WARNING, t.tag) << "retrying " << t.rpc_name << " for path " << t.path_string
+                            << " on rebuilt tree: " << ServerLocalCacheProvider::describe(*next) << std::endl;
         snap = std::move(next);
     }
     return make_failure(-EHOSTUNREACH);
@@ -382,87 +432,94 @@ std::optional<Reply> forward_with_failover(const tl::engine& engine, const tl::r
 
 std::string ServerLocalCacheProvider::host_of(const std::string& addr) {
     for(const auto& pair : global_peer_pairs)
-        if(pair.second == addr) return pair.first;
+        if(pair.second == addr)
+            return pair.first;
     return addr;
 }
 
 std::string ServerLocalCacheProvider::describe(const CopperTree::Snapshot& snap) {
     std::string out = "epoch=" + std::to_string(snap.epoch) + " generation=" + std::to_string(snap.generation) +
-                      " members=" + std::to_string(snap.view.members.size()) + " local_dead=[";
-    for(std::size_t i = 0; i < snap.local_dead.size(); ++i) out += (i ? "," : "") + host_of(snap.local_dead[i]);
+    " members=" + std::to_string(snap.view.members.size()) + " local_dead=[";
+    for(std::size_t i = 0; i < snap.local_dead.size(); ++i)
+        out += (i ? "," : "") + host_of(snap.local_dead[i]);
     out += "] ";
-    if(!snap.member) return out + "evicted (not a member)";
-    if(snap.view.is_root()) return out + "role=root";
+    if(!snap.member)
+        return out + "evicted (not a member)";
+    if(snap.view.is_root())
+        return out + "role=root";
     out += "parent=" + host_of(*snap.view.parent()) + " ancestors=[";
-    for(std::size_t i = 0; i < snap.view.ancestors.size(); ++i) out += (i ? "," : "") + host_of(snap.view.ancestors[i]);
+    for(std::size_t i = 0; i < snap.view.ancestors.size(); ++i)
+        out += (i ? "," : "") + host_of(snap.view.ancestors[i]);
     return out + "]";
 }
 
-bool ServerLocalCacheProvider::report_node_failure(const std::string& addr, const std::string& reason,
-                                                   const char* detected_by) {
+bool ServerLocalCacheProvider::report_node_failure(const std::string& addr, const std::string& reason, const char* detected_by) {
     const bool changed = tree_state.mark_dead(addr);
     const auto snap = tree_state.current();
-    if(!changed) return false;
+    if(!changed)
+        return false;
     LOG(ERROR) << "NODE_FAILURE node=" << host_of(addr) << " addr=" << addr << " detected_by=" << detected_by
                << " reason=\"" << reason << "\"; rebuilt tree: " << describe(*snap) << std::endl;
     try {
         std::lock_guard<std::mutex> g(failure_reports_mtx);
         failure_reports.push_back(FailureReport{addr, reason, detected_by, tree_now_ms(), snap->generation,
-                                                snap->view.parent() ? *snap->view.parent() : std::string()});
+        snap->view.parent() ? *snap->view.parent() : std::string()});
     } catch(...) {
     }
     return true;
 }
 
-void ServerLocalCacheProvider::rpcMembershipUpdate(const tl::request& req, const std::uint64_t epoch,
-                                                   const std::vector<std::string>& members) const {
-    membership_return_type reply{0, ""};
-    if(epoch == 0) {  // query
-        reply = {0, describe(*tree_state.current())};
-        req.respond(reply);
-        return;
-    }
-    // Members must be the original address list with entries removed (order
-    // kept, no duplicates, nothing new); that is what keeps every parent at a
-    // lower original rank across epochs.
+namespace {
+// Members must be the original address list with entries removed (order
+// kept, no duplicates, nothing new); that is what keeps every parent at a
+// lower original rank across epochs.
+bool is_ordered_subset(const std::vector<std::string>& members, const std::vector<std::string>& original) {
+    if(members.empty())
+        return false;
     std::size_t pos = 0;
-    bool valid = !members.empty();
     for(const auto& m : members) {
-        while(pos < node_address_data.size() && node_address_data[pos] != m) ++pos;
-        if(pos == node_address_data.size()) {
-            valid = false;
-            break;
-        }
+        while(pos < original.size() && original[pos] != m)
+            ++pos;
+        if(pos == original.size())
+            return false;
         ++pos;
     }
-    if(!valid) {
-        reply = {-EINVAL, "member list is not an ordered subset of the startup address book"};
-    } else {
-        switch(tree_state.apply(epoch, members)) {
-        case CopperTree::TreeState::Apply::applied:
-            reply = {0, describe(*tree_state.current())};
-            break;
-        case CopperTree::TreeState::Apply::stale:
-            reply = {1, "stale epoch; " + describe(*tree_state.current())};
-            break;
-        case CopperTree::TreeState::Apply::not_member:
-            reply = {2, "this node is not a member of epoch " + std::to_string(epoch)};
-            break;
-        case CopperTree::TreeState::Apply::invalid:
-            reply = {-EINVAL, "invalid member list"};
-            break;
-        }
+    return true;
+}
+
+ServerLocalCacheProvider::membership_return_type apply_membership(const std::uint64_t epoch, const std::vector<std::string>& members) {
+    using Apply = CopperTree::TreeState::Apply;
+    auto& state = ServerLocalCacheProvider::tree_state;
+    switch(state.apply(epoch, members)) {
+    case Apply::applied: return {0, ServerLocalCacheProvider::describe(*state.current())};
+    case Apply::stale: return {1, "stale epoch; " + ServerLocalCacheProvider::describe(*state.current())};
+    case Apply::not_member: return {2, "this node is not a member of epoch " + std::to_string(epoch)};
+    case Apply::invalid: break;
     }
+    return {-EINVAL, "invalid member list"};
+}
+} // namespace
+
+void ServerLocalCacheProvider::rpcMembershipUpdate(const tl::request& req,
+const std::uint64_t epoch,
+const std::vector<std::string>& members) const {
+    if(epoch == 0) { // query
+        req.respond(membership_return_type{0, describe(*tree_state.current())});
+        return;
+    }
+    const membership_return_type reply = is_ordered_subset(members, node_address_data) ?
+    apply_membership(epoch, members) :
+    membership_return_type{-EINVAL, "member list is not an ordered subset of the startup address book"};
     if(reply.first == 0 || reply.first == 2)
-        LOG(WARNING) << "MEMBERSHIP_UPDATE epoch=" << epoch << " members=" << members.size() << ": " << reply.second
-                     << std::endl;
+        LOG(WARNING) << "MEMBERSHIP_UPDATE epoch=" << epoch << " members=" << members.size() << ": " << reply.second << std::endl;
     req.respond(reply);
 }
 
 void ServerLocalCacheProvider::health_check_ancestors(const tl::engine& engine) {
     auto snap = tree_state.current();
     for(const auto& addr : snap->view.ancestors) {
-        if(health_stop.load()) return;
+        if(health_stop.load())
+            return;
         std::string error;
         bool alive = false;
         try {
@@ -470,7 +527,8 @@ void ServerLocalCacheProvider::health_check_ancestors(const tl::engine& engine) 
             const tl::endpoint& ep = lease.get(addr, [&engine](const std::string& a) { return lookup_peer(engine, a); });
             alive = probe_alive(ep, Constants::health_probe_timeout_ms, &error);
         } catch(const std::exception& ex) {
-            if(peer_endpoints.closed()) return;
+            if(peer_endpoints.closed())
+                return;
             error = ex.what();
         }
         int misses = 0;
@@ -483,11 +541,11 @@ void ServerLocalCacheProvider::health_check_ancestors(const tl::engine& engine) 
             LOG(WARNING) << "health check: ancestor " << host_of(addr) << " missed probe " << misses << "/"
                          << Constants::health_fail_threshold << " (" << error << ")" << std::endl;
             if(misses >= Constants::health_fail_threshold) {
-                report_node_failure(addr, "missed " + std::to_string(misses) + " consecutive health probes (" + error + ")",
-                                    "health_check");
+                report_node_failure(
+                addr, "missed " + std::to_string(misses) + " consecutive health probes (" + error + ")", "health_check");
                 std::lock_guard<std::mutex> g(health_misses_mtx);
                 health_misses.erase(addr);
-                return;  // next sweep checks the new ancestors
+                return; // next sweep checks the new ancestors
             }
         }
     }
@@ -497,236 +555,216 @@ void ServerLocalCacheProvider::rpcIsReady(const tl::request& req) const {
     req.respond(provider_ready.load());
 }
 
-void ServerLocalCacheProvider::rpcLstat(const tl::request& req, const bool dest, const std::string& path_string) const {
+namespace {
+// ---------------------------------------------------------------------------
+// Path RPCs (rpc_lstat, rpc_readfile, rpc_readdir) share one request flow,
+// serve_path_rpc(): local cache -> (segment root) underlying filesystem, or
+// (non-root) coalesced forward to the parent with failover -> cache admission
+// -> reply. Each *Ops struct holds only what differs between the three.
+// ---------------------------------------------------------------------------
+enum class Source { local_cache, negative_ttl, storage, parent, coalesced };
+
+template <typename Reply> struct Fetched {
+    Reply reply;
+    Source source;
+};
+
+// Leader/follower coalescing of concurrent parent RPCs for one path
+// (BLOCK_REDUNDANT_RPCS); without it every request is its own leader.
+class CoalescedPath {
+    public:
 #ifdef BLOCK_REDUNDANT_RPCS
-    std::optional<PathStatusCache::Request> path_request;
+    CoalescedPath(PathStatusCache& table, const std::string& path) : table_(table), request_(table.begin(path)) {
+    }
+    bool follower() const {
+        return !request_.is_leader();
+    }
+    ssize_t wait() {
+        return table_.wait(request_);
+    }
+    void complete(const ssize_t status) {
+        if(request_.is_leader())
+            table_.complete(request_, status);
+    }
+
+    private:
+    PathStatusCache& table_;
+    PathStatusCache::Request request_;
+#else
+    CoalescedPath(PathStatusCache&, const std::string&) {
+    }
+    bool follower() const {
+        return false;
+    }
+    ssize_t wait() {
+        return 0;
+    }
+    void complete(ssize_t) {
+    }
 #endif
-    const auto& req_from_addr = static_cast<std::string>(req.get_endpoint());
-    const auto& my_curr_node_addr = static_cast<std::string>(get_engine().self());
+};
 
-    LOG(DEBUG, RPC_METADATA_TAG) << "my address:" << my_curr_node_addr << std::endl;
-    LOG(DEBUG, RPC_METADATA_TAG) << "req_coming_from_addr:" << req_from_addr << ", path_string: " << path_string
-                                 << std::endl;
+struct LstatOps {
+    using Reply = ServerLocalCacheProvider::lstat_return_type;
+    static constexpr const char* name = "rpc_lstat";
+    static constexpr const char* tag = RPC_METADATA_TAG;
+    static const tl::remote_procedure& rpc() {
+        return ServerLocalCacheProvider::rpc_lstat;
+    }
+    static PathStatusCache& coalesce_table() {
+        return CacheTables::md_path_status_cache_table;
+    }
+    static Reply failure(const int status) {
+        return Reply(status, std::vector<std::byte>{});
+    }
+    static bool coalesced_ok(const ssize_t status) {
+        return status == Constants::fs_operation_success;
+    }
+    static bool cacheable(const Reply& r) {
+        return r.first == static_cast<int>(Constants::fs_operation_success);
+    }
 
-    lstat_return_type lstat_response;
-    bool cached = false;
-    bool served_from_negative_ttl = false;
-    // One tree snapshot per request (swapped atomically on rebuild).
-    auto snap = tree_state.current();
-    // Underlying-filesystem path: segment roots, and non-roots with no live
-    // ancestor left (-failover_direct_storage).
-    auto read_storage = [&]() {
-        LOG(DEBUG, RPC_METADATA_TAG) << "requesting data from underlying filesystem" << std::endl;
-        lstat_response = root_storage_reply<lstat_return_type, std::vector<std::byte>>(
-            get_engine(), "stat", path_string, [&path_string] {
-                return [path = path_string]() -> lstat_return_type {
-                    CuStat cu_stat;
-                    if(lstat(path.c_str(), cu_stat.get_st()) == -1) {
-                        return lstat_return_type(-errno, std::vector<std::byte>(0));
-                    }
-                    return lstat_return_type(Constants::fs_operation_success, cu_stat.get_vec());
-                };
-            });
-        const int saved_errno = -lstat_response.first;
+    static std::optional<Reply> cached_reply(const ssize_t status, const std::string& path) {
+        const auto entry = CacheTables::md_cache_table.get(path);
+        if(!entry)
+            return std::nullopt;
+        return Reply(static_cast<int>(status), entry->get_vec());
+    }
+    // Metadata is served from the cache for both intermediate and final
+    // requests; a recent ENOENT is served from the negative TTL cache.
+    static std::optional<Fetched<Reply>> lookup_local(const std::string& path, bool /*dest*/) {
+        if(auto hit = cached_reply(Constants::fs_operation_success, path))
+            return Fetched<Reply>{std::move(*hit), Source::local_cache};
+        if(metadata_enoent_ttl_hit(path))
+            return Fetched<Reply>{failure(-ENOENT), Source::negative_ttl};
+        return std::nullopt;
+    }
+    static void cache_put(const std::string& path, const Reply& r) {
+        CacheTables::md_cache_table.put_force(path, CuStat{r.second});
+    }
+    static void note_reply(const std::string& path, const Reply& r, const Source source) {
+        if(source != Source::negative_ttl)
+            update_metadata_enoent_ttl(path, r.first);
+    }
+    static Reply read_storage(const tl::engine& engine, const std::string& path_string) {
+        const Reply reply = root_storage_reply<Reply, std::vector<std::byte>>(engine, "stat", path_string, [&path_string] {
+            return [path = path_string]() -> Reply {
+                CuStat cu_stat;
+                if(lstat(path.c_str(), cu_stat.get_st()) == -1)
+                    return Reply(-errno, std::vector<std::byte>(0));
+                return Reply(Constants::fs_operation_success, cu_stat.get_vec());
+            };
+        });
+        const int saved_errno = -reply.first;
         if(saved_errno == ENOENT) {
             // Python and Conda startup probe many optional paths. Missing-path
             // metadata lookups are expected and should not look like failures.
-            LOG(DEBUG, RPC_METADATA_TAG) << "storage stat for path: " << path_string
-                                         << " returned with errno: " << saved_errno << std::endl;
+            LOG(DEBUG, tag) << "storage stat for path: " << path_string << " returned with errno: " << saved_errno << std::endl;
         } else if(saved_errno > 0 && saved_errno != ETIMEDOUT && saved_errno != EAGAIN && saved_errno != EIO) {
-            LOG(ERROR) << "storage stat for path: " << path_string << " returned with errno: " << saved_errno
-                       << std::endl;
+            LOG(ERROR) << "storage stat for path: " << path_string << " returned with errno: " << saved_errno << std::endl;
         }
-    };
-    const auto entry_opt = CacheTables::md_cache_table.get(path_string);
+        return reply;
+    }
+};
 
-    if(entry_opt.has_value()) {
-        LOG(DEBUG, RPC_METADATA_TAG) << "found in local cache" << std::endl;
-        lstat_response = lstat_return_type(Constants::fs_operation_success, entry_opt->get_vec());
-        cached = true;
-        update_metadata_enoent_ttl(path_string, Constants::fs_operation_success);
-    } else if(metadata_enoent_ttl_hit(path_string)) {
-        lstat_response = lstat_return_type(-ENOENT, std::vector<std::byte>(0));
-        cached = true;
-        served_from_negative_ttl = true;
-    } else if(snap->view.is_root()) {
-        read_storage();
-    } else {
-#ifdef BLOCK_REDUNDANT_RPCS
-        path_request = CacheTables::md_path_status_cache_table.begin(path_string);
-        if(path_request->is_leader()) {
-            LOG(DEBUG, RPC_METADATA_TAG) << "first to request path_string" << std::endl;
-#endif
-            if(auto forwarded = forward_with_failover<lstat_return_type>(
-                   get_engine(), rpc_lstat, "rpc_lstat", RPC_METADATA_TAG, path_string, snap,
-                   [](const int status) { return lstat_return_type(status, std::vector<std::byte>{}); })) {
-                lstat_response = std::move(*forwarded);
-                if(CopperError::is_success(lstat_response.first)) note_first_successful_parent_rpc("rpc_lstat", path_string);
-            } else {
-                read_storage();
-            }
-#ifdef BLOCK_REDUNDANT_RPCS
-        } else {
-            LOG(DEBUG, RPC_METADATA_TAG) << " not first to request path_string, waiting on cache entry..." << std::endl;
-            const int status = static_cast<int>(CacheTables::md_path_status_cache_table.wait(*path_request));
-
-            if(status != 0) {
-                lstat_response = std::make_pair(status, std::vector<std::byte>(0));
-            } else {
-                const auto entry = CacheTables::md_cache_table.get(path_string);
-                lstat_response = entry ? std::make_pair(status, entry->get_vec())
-                                       : std::make_pair(-EIO, std::vector<std::byte>{});
-            }
-
-            cached = true;
-        }
-#endif
+struct ReadOps {
+    using Reply = ServerLocalCacheProvider::read_return_type;
+    static constexpr const char* name = "rpc_readfile";
+    static constexpr const char* tag = RPC_DATA_TAG;
+    static const tl::remote_procedure& rpc() {
+        return ServerLocalCacheProvider::rpc_readfile;
+    }
+    static PathStatusCache& coalesce_table() {
+        return CacheTables::data_path_status_cache_table;
+    }
+    static Reply failure(const int status) {
+        return Reply(status, std::vector<std::byte>{});
+    }
+    static bool coalesced_ok(const ssize_t status) {
+        return status >= 0;
+    }
+    static bool cacheable(const Reply& r) {
+        return CopperError::is_success(r.first);
     }
 
-    if(!served_from_negative_ttl) {
-        update_metadata_enoent_ttl(path_string, lstat_response.first);
+    static std::optional<Reply> cached_reply(const ssize_t status, const std::string& path) {
+        const auto entry = CacheTables::data_cache_table.get(path);
+        if(!entry)
+            return std::nullopt;
+        return Reply(status, *entry);
     }
-
-    if(!cached && lstat_response.first == Constants::fs_operation_success) {
-        LOG(DEBUG, RPC_METADATA_TAG) << "caching intermediate rpc_lstat_response" << std::endl;
-        CacheTables::md_cache_table.put_force(path_string, CuStat{lstat_response.second});
-    } else if(cached) {
-        LOG(DEBUG, RPC_METADATA_TAG) << "lstat response already cached" << std::endl;
-    } else {
-        LOG(DEBUG, RPC_METADATA_TAG) << "lstat response != 0, not caching intermediate rpc_lstat_response" << std::endl;
+    // Final (dest) reads always go to the source so the client sees fresh data.
+    static std::optional<Fetched<Reply>> lookup_local(const std::string& path, const bool dest) {
+        if(dest)
+            return std::nullopt;
+        const auto entry = CacheTables::data_cache_table.get(path);
+        if(!entry)
+            return std::nullopt;
+        return Fetched<Reply>{Reply(static_cast<ssize_t>(entry->size()), *entry), Source::local_cache};
     }
-
-#ifdef BLOCK_REDUNDANT_RPCS
-    if(path_request && path_request->is_leader())
-        CacheTables::md_path_status_cache_table.complete(*path_request, lstat_response.first);
-#endif
-
-    if(!dest) {
-        TIME_RPC(req.respond(lstat_response));
-    } else {
-        LOG(DEBUG, RPC_METADATA_TAG) << "returning final response to client" << std::endl;
-        TIME_RPC(req.respond(lstat_response.first));
+    static void cache_put(const std::string& path, const Reply& r) {
+        CacheTables::data_cache_table.put_force(path, std::vector<std::byte>(r.second));
     }
-}
-
-void ServerLocalCacheProvider::rpcRead(const tl::request& req, const bool dest, const std::string& path_string) const {
-#ifdef BLOCK_REDUNDANT_RPCS
-    std::optional<PathStatusCache::Request> path_request;
-#endif
-    const auto& req_from_addr = static_cast<std::string>(req.get_endpoint());
-    const auto& my_curr_node_addr = static_cast<std::string>(get_engine().self());
-
-    LOG(DEBUG, RPC_DATA_TAG) << "my address:" << my_curr_node_addr << std::endl;
-    LOG(DEBUG, RPC_DATA_TAG) << "req_coming_from_addr: " << req_from_addr << ", path_string: " << path_string << std::endl;
-
-    read_return_type read_response;
-    bool cached = false;
-    // One tree snapshot per request (swapped atomically on rebuild).
-    auto snap = tree_state.current();
-    // Underlying-filesystem path: segment roots, and non-roots with no live
-    // ancestor left (-failover_direct_storage).
-    auto read_storage = [&]() {
-        LOG(DEBUG, RPC_DATA_TAG) << "requesting data from underlying filesystem" << std::endl;
+    static void note_reply(const std::string&, const Reply&, Source) {
+    }
+    static Reply read_storage(const tl::engine& engine, const std::string& path_string) {
         // read_ent_file throws on open/fstat/read errors; the worker turns that
-        // into -EIO (as before this change), so the offload only adds
-        // -ETIMEDOUT / -EAGAIN, and -EIO for a failed submission.
-        read_response = root_storage_reply<read_return_type, std::vector<std::byte>>(
-            get_engine(), "read", path_string, [&path_string] {
-                return [path = path_string]() -> read_return_type {
-                    try {
-                        auto bytes = Util::read_ent_file(path);
-                        const auto size = static_cast<ssize_t>(bytes.size());
-                        return read_return_type(size, std::move(bytes));
-                    } catch(const std::exception& e) {
-                        LOG(WARNING, RPC_DATA_TAG) << e.what() << std::endl;
-                        return std::make_pair(-EIO, std::vector<std::byte>(0));
-                    }
-                };
-            });
-    };
-    const auto entry_opt = CacheTables::data_cache_table.get(path_string);
+        // into -EIO, so the offload only adds -ETIMEDOUT / -EAGAIN, and -EIO
+        // for a failed submission.
+        return root_storage_reply<Reply, std::vector<std::byte>>(engine, "read", path_string, [&path_string] {
+            return [path = path_string]() -> Reply {
+                try {
+                    auto bytes = Util::read_ent_file(path);
+                    const auto size = static_cast<ssize_t>(bytes.size());
+                    return Reply(size, std::move(bytes));
+                } catch(const std::exception& e) {
+                    LOG(WARNING, tag) << e.what() << std::endl;
+                    return Reply(-EIO, std::vector<std::byte>(0));
+                }
+            };
+        });
+    }
+};
 
-    if(!dest && entry_opt.has_value()) {
-        LOG(DEBUG, RPC_DATA_TAG) << "found in local cache" << std::endl;
-        const auto bytes = entry_opt.value();
-        read_response = std::make_pair(bytes.size(), bytes);
-        cached = true;
-    } else if(snap->view.is_root()) {
-        read_storage();
-    } else {
-#ifdef BLOCK_REDUNDANT_RPCS
-        path_request = CacheTables::data_path_status_cache_table.begin(path_string);
-        if(path_request->is_leader()) {
-            LOG(DEBUG, RPC_DATA_TAG) << "first to request path_string" << std::endl;
-#endif
-            if(auto forwarded = forward_with_failover<read_return_type>(
-                   get_engine(), rpc_readfile, "rpc_readfile", RPC_DATA_TAG, path_string, snap,
-                   [](const int status) { return read_return_type(status, std::vector<std::byte>{}); })) {
-                read_response = std::move(*forwarded);
-                if(CopperError::is_success(read_response.first)) note_first_successful_parent_rpc("rpc_readfile", path_string);
-            } else {
-                read_storage();
-            }
-#ifdef BLOCK_REDUNDANT_RPCS
-        } else {
-            LOG(DEBUG, RPC_DATA_TAG) << " not first to request path_string, waiting on cache entry..." << std::endl;
-            const ssize_t status = CacheTables::data_path_status_cache_table.wait(*path_request);
-
-            if(status < 0) {
-                read_response = read_return_type(status, std::vector<std::byte>(0));
-            } else {
-                const auto entry = CacheTables::data_cache_table.get(path_string);
-                read_response = entry ? read_return_type(status, *entry)
-                                      : read_return_type(-EIO, std::vector<std::byte>{});
-            }
-
-            cached = true;
-        }
-#endif
+struct ReaddirOps {
+    using Reply = ServerLocalCacheProvider::readdir_return_type;
+    static constexpr const char* name = "rpc_readdir";
+    static constexpr const char* tag = RPC_READDIR_TAG;
+    static const tl::remote_procedure& rpc() {
+        return ServerLocalCacheProvider::rpc_readdir;
+    }
+    static PathStatusCache& coalesce_table() {
+        return CacheTables::tree_path_status_cache_table;
+    }
+    static Reply failure(const int status) {
+        return Reply(status, std::vector<std::string>{});
+    }
+    static bool coalesced_ok(const ssize_t status) {
+        return status == Constants::fs_operation_success;
+    }
+    static bool cacheable(const Reply& r) {
+        return r.first == static_cast<int>(Constants::fs_operation_success);
     }
 
-    if(!cached && CopperError::is_success(read_response.first)) {
-        LOG(DEBUG, RPC_READDIR_TAG) << "caching intermediate rpc_readfile_response" << std::endl;
-        CacheTables::data_cache_table.put_force(path_string, std::vector<std::byte>(read_response.second));
-    } else if(cached) {
-        LOG(DEBUG, RPC_DATA_TAG) << "readfile response already cached" << std::endl;
-    } else {
-        LOG(DEBUG, RPC_DATA_TAG) << "readfile response < 0, not caching intermediate rpc_readfile_response" << std::endl;
+    static std::optional<Reply> cached_reply(const ssize_t status, const std::string& path) {
+        const auto entry = CacheTables::tree_cache_table.get(path);
+        if(!entry)
+            return std::nullopt;
+        return Reply(static_cast<int>(status), *entry);
     }
-
-#ifdef BLOCK_REDUNDANT_RPCS
-    if(path_request && path_request->is_leader())
-        CacheTables::data_path_status_cache_table.complete(*path_request, read_response.first);
-#endif
-
-    if(!dest) {
-        LOG(DEBUG, RPC_DATA_TAG) << "byte size: " << read_response.second.size() << std::endl;
-        TIME_RPC(req.respond(read_response));
-    } else {
-        LOG(DEBUG, RPC_DATA_TAG) << "returning final response to client" << std::endl;
-        TIME_RPC(req.respond(read_response.first));
+    static std::optional<Fetched<Reply>> lookup_local(const std::string& path, const bool dest) {
+        if(dest)
+            return std::nullopt;
+        if(auto hit = cached_reply(Constants::fs_operation_success, path))
+            return Fetched<Reply>{std::move(*hit), Source::local_cache};
+        return std::nullopt;
     }
-}
-
-void ServerLocalCacheProvider::rpcReaddir(const tl::request& req, const bool dest, const std::string& path_string) const {
-#ifdef BLOCK_REDUNDANT_RPCS
-    std::optional<PathStatusCache::Request> path_request;
-#endif
-    const auto& req_from_addr = static_cast<std::string>(req.get_endpoint());
-    const auto& my_curr_node_addr = static_cast<std::string>(get_engine().self());
-
-    LOG(DEBUG, RPC_READDIR_TAG) << "my address:" << my_curr_node_addr << std::endl;
-    LOG(DEBUG, RPC_READDIR_TAG) << "req_coming_from_addr: " << req_from_addr << ", path_string: " << path_string
-                                << std::endl;
-
-    readdir_return_type readdir_response;
-    bool cached = false;
-    // One tree snapshot per request (swapped atomically on rebuild).
-    auto snap = tree_state.current();
-    // Underlying-filesystem path: segment roots, and non-roots with no live
-    // ancestor left (-failover_direct_storage).
-    auto read_storage = [&]() {
-        LOG(DEBUG, RPC_READDIR_TAG) << "requesting data from underlying filesystem" << std::endl;
+    static void cache_put(const std::string& path, const Reply& r) {
+        CacheTables::tree_cache_table.put_force(path, std::vector<std::string>(r.second));
+    }
+    static void note_reply(const std::string&, const Reply&, Source) {
+    }
+    static Reply read_storage(const tl::engine& engine, const std::string& path_string) {
         // opendir/readdir/closedir run together on one worker (RAII DIR handle).
         // The opendir-vs-readdir flag only selects the log level; it is atomic
         // because a timed-out worker may still set it after we read it. It is
@@ -734,22 +772,24 @@ void ServerLocalCacheProvider::rpcReaddir(const tl::request& req, const bool des
         // shared_ptr is noexcept, and a null flag (preparation failed) reads
         // as false.
         std::shared_ptr<std::atomic<bool>> opendir_failed;
-        readdir_response = root_storage_reply<readdir_return_type, std::vector<std::string>>(
-            get_engine(), "readdir", path_string, [&path_string, &opendir_failed] {
-                auto flag = std::make_shared<std::atomic<bool>>(false);
-                opendir_failed = flag;
-                return [path = path_string, flag]() -> readdir_return_type {
-                    auto listing = RootStorage::list_directory(path);
-                    flag->store(listing.opendir_failed, std::memory_order_relaxed);
-                    if(listing.status != 0) return readdir_return_type(listing.status, std::vector<std::string>(0));
-                    return readdir_return_type(Constants::fs_operation_success, std::move(listing.entries));
-                };
-            });
-        const int saved_errno = -readdir_response.first;
-        const bool from_opendir = opendir_failed && opendir_failed->load(std::memory_order_relaxed);
+        const Reply reply =
+        root_storage_reply<Reply, std::vector<std::string>>(engine, "readdir", path_string, [&path_string, &opendir_failed] {
+            auto flag = std::make_shared<std::atomic<bool>>(false);
+            opendir_failed = flag;
+            return [path = path_string, flag]() -> Reply {
+                auto listing = RootStorage::list_directory(path);
+                flag->store(listing.opendir_failed, std::memory_order_relaxed);
+                if(listing.status != 0)
+                    return Reply(listing.status, std::vector<std::string>(0));
+                return Reply(Constants::fs_operation_success, std::move(listing.entries));
+            };
+        });
+        log_storage_errno(path_string, -reply.first, opendir_failed && opendir_failed->load(std::memory_order_relaxed));
+        return reply;
+    }
+    static void log_storage_errno(const std::string& path_string, const int saved_errno, const bool from_opendir) {
         if(from_opendir && (saved_errno == ENOENT || saved_errno == ENOTDIR)) {
-            LOG(DEBUG, RPC_READDIR_TAG) << "storage opendir for path: " << path_string
-                                        << " returned with errno: " << saved_errno << std::endl;
+            LOG(DEBUG, tag) << "storage opendir for path: " << path_string << " returned with errno: " << saved_errno << std::endl;
         } else if(from_opendir) {
             LOG(WARNING) << "failed to passthrough readdir" << std::endl;
             LOG(ERROR) << "storage opendir for path: " << path_string << " returned with errno: " << saved_errno
@@ -759,67 +799,87 @@ void ServerLocalCacheProvider::rpcReaddir(const tl::request& req, const bool des
             LOG(ERROR) << "storage readdir for path: " << path_string << " returned with errno: " << saved_errno
                        << std::endl;
         }
-    };
-    const auto entry_opt = CacheTables::tree_cache_table.get(path_string);
-
-    if(!dest && entry_opt.has_value()) {
-        LOG(DEBUG, RPC_READDIR_TAG) << "found in local cache" << std::endl;
-        const auto paths = entry_opt.value();
-        readdir_response = std::make_pair(Constants::fs_operation_success, paths);
-        cached = true;
-    } else if(snap->view.is_root()) {
-        read_storage();
-    } else {
-#ifdef BLOCK_REDUNDANT_RPCS
-        path_request = CacheTables::tree_path_status_cache_table.begin(path_string);
-        if(path_request->is_leader()) {
-            LOG(DEBUG, RPC_READDIR_TAG) << "first to request path_string" << std::endl;
-#endif
-            if(auto forwarded = forward_with_failover<readdir_return_type>(
-                   get_engine(), rpc_readdir, "rpc_readdir", RPC_READDIR_TAG, path_string, snap,
-                   [](const int status) { return readdir_return_type(status, std::vector<std::string>{}); })) {
-                readdir_response = std::move(*forwarded);
-                if(CopperError::is_success(readdir_response.first)) note_first_successful_parent_rpc("rpc_readdir", path_string);
-            } else {
-                read_storage();
-            }
-#ifdef BLOCK_REDUNDANT_RPCS
-        } else {
-            LOG(DEBUG, RPC_READDIR_TAG) << "not first to request path_string, waiting on cache entry..." << std::endl;
-            const int status = static_cast<int>(CacheTables::tree_path_status_cache_table.wait(*path_request));
-
-            if(status != Constants::fs_operation_success) {
-                readdir_response = std::make_pair(status, std::vector<std::string>(0));
-            } else {
-                const auto entry = CacheTables::tree_cache_table.get(path_string);
-                readdir_response = entry ? std::make_pair(status, *entry)
-                                         : std::make_pair(-EIO, std::vector<std::string>{});
-            }
-
-            cached = true;
-        }
-#endif
     }
+};
 
-    if(!cached && readdir_response.first == Constants::fs_operation_success) {
-        LOG(DEBUG, RPC_READDIR_TAG) << "caching intermediate rpc_readfile_response" << std::endl;
-        CacheTables::tree_cache_table.put_force(path_string, std::vector<std::string>(readdir_response.second));
-    } else if(cached) {
-        LOG(DEBUG, RPC_READDIR_TAG) << "readdir response already cached" << std::endl;
-    } else {
-        LOG(DEBUG, RPC_READDIR_TAG) << "readdir response != 0, not caching intermediate rpc_readfile_response"
-                                    << std::endl;
+// A follower of a coalesced request reads what the leader cached.
+template <typename Ops> typename Ops::Reply reply_from_coalesced(const ssize_t status, const std::string& path) {
+    if(!Ops::coalesced_ok(status))
+        return Ops::failure(static_cast<int>(status));
+    auto entry = Ops::cached_reply(status, path);
+    return entry ? std::move(*entry) : Ops::failure(-EIO);
+}
+
+// Cache miss: segment roots read the underlying filesystem; other nodes
+// forward to the parent (one tree snapshot per request, swapped atomically
+// on rebuild) and fall back to the filesystem when no ancestor is left.
+template <typename Ops>
+Fetched<typename Ops::Reply>
+fetch_from_tree(const tl::engine& engine, const std::string& path, std::optional<CoalescedPath>& coalesced) {
+    using Reply = typename Ops::Reply;
+    auto snap = ServerLocalCacheProvider::tree_state.current();
+    if(snap->view.is_root())
+        return {Ops::read_storage(engine, path), Source::storage};
+    coalesced.emplace(Ops::coalesce_table(), path);
+    if(coalesced->follower()) {
+        LOG(DEBUG, Ops::tag) << "not first to request path_string, waiting on cache entry..." << std::endl;
+        return {reply_from_coalesced<Ops>(coalesced->wait(), path), Source::coalesced};
     }
+    const ForwardTarget target{engine, Ops::rpc(), Ops::name, Ops::tag, path};
+    std::optional<Reply> forwarded = forward_with_failover<Reply>(target, std::move(snap), &Ops::failure);
+    if(!forwarded)
+        return {Ops::read_storage(engine, path), Source::storage};
+    if(CopperError::is_success(forwarded->first))
+        note_first_successful_parent_rpc(Ops::name, path);
+    return {std::move(*forwarded), Source::parent};
+}
 
-#ifdef BLOCK_REDUNDANT_RPCS
-    if(path_request && path_request->is_leader())
-        CacheTables::tree_path_status_cache_table.complete(*path_request, readdir_response.first);
-#endif
+template <typename Ops>
+void admit_to_cache(const std::string& path, const typename Ops::Reply& reply, const bool cached) {
+    if(cached) {
+        LOG(DEBUG, Ops::tag) << Ops::name << " response already cached" << std::endl;
+    } else if(Ops::cacheable(reply)) {
+        LOG(DEBUG, Ops::tag) << "caching intermediate " << Ops::name << " response" << std::endl;
+        Ops::cache_put(path, reply);
+    } else {
+        LOG(DEBUG, Ops::tag) << Ops::name << " response status " << reply.first << ", not caching" << std::endl;
+    }
+}
+
+template <typename Ops>
+void serve_path_rpc(const tl::request& req, const tl::engine& engine, const bool dest, const std::string& path_string) {
+    LOG(DEBUG, Ops::tag) << "my address:" << static_cast<std::string>(engine.self()) << std::endl;
+    LOG(DEBUG, Ops::tag) << "req_coming_from_addr: " << static_cast<std::string>(req.get_endpoint())
+                         << ", path_string: " << path_string << std::endl;
+
+    std::optional<CoalescedPath> coalesced;
+    auto local = Ops::lookup_local(path_string, dest);
+    Fetched<typename Ops::Reply> got = local ? std::move(*local) : fetch_from_tree<Ops>(engine, path_string, coalesced);
+    Ops::note_reply(path_string, got.reply, got.source);
+    const bool cached = got.source == Source::local_cache || got.source == Source::negative_ttl || got.source == Source::coalesced;
+    admit_to_cache<Ops>(path_string, got.reply, cached);
+    // Followers wake on complete() and read the cache: admit first.
+    if(coalesced)
+        coalesced->complete(got.reply.first);
 
     if(!dest) {
-        TIME_RPC(req.respond(readdir_response));
+        LOG(DEBUG, Ops::tag) << "payload size: " << got.reply.second.size() << std::endl;
+        TIME_RPC(req.respond(got.reply));
     } else {
-        LOG(DEBUG, RPC_READDIR_TAG) << "returning final response to client" << std::endl;
-        TIME_RPC(req.respond(readdir_response.first));
+        LOG(DEBUG, Ops::tag) << "returning final response to client" << std::endl;
+        TIME_RPC(req.respond(got.reply.first));
     }
+}
+} // namespace
+
+void ServerLocalCacheProvider::rpcLstat(const tl::request& req, const bool dest, const std::string& path_string) const {
+    serve_path_rpc<LstatOps>(req, get_engine(), dest, path_string);
+}
+
+void ServerLocalCacheProvider::rpcRead(const tl::request& req, const bool dest, const std::string& path_string) const {
+    serve_path_rpc<ReadOps>(req, get_engine(), dest, path_string);
+}
+
+void ServerLocalCacheProvider::rpcReaddir(const tl::request& req, const bool dest, const std::string& path_string) const {
+    serve_path_rpc<ReaddirOps>(req, get_engine(), dest, path_string);
 }

@@ -34,23 +34,28 @@ namespace CopperTree {
 
 inline std::uint64_t fingerprint(const std::vector<std::string>& members, const int trees) {
     std::uint64_t h = 1469598103934665603ULL;
-    auto mix = [&h](const unsigned char c) { h ^= c; h *= 1099511628211ULL; };
+    auto mix = [&h](const unsigned char c) {
+        h ^= c;
+        h *= 1099511628211ULL;
+    };
     for(const auto& m : members) {
-        for(const char c : m) mix(static_cast<unsigned char>(c));
+        for(const char c : m)
+            mix(static_cast<unsigned char>(c));
         mix('\n');
     }
-    for(const char c : std::to_string(trees)) mix(static_cast<unsigned char>(c));
+    for(const char c : std::to_string(trees))
+        mix(static_cast<unsigned char>(c));
     return h;
 }
 
 struct Snapshot {
-    TreeView view;                        // routing view (members minus local dead)
-    std::uint64_t epoch = 0;              // supervisor epoch the members came from
-    std::uint64_t generation = 0;         // bumps on every swap (epoch or local rebuild)
-    std::vector<std::string> local_dead;  // nodes this daemon removed itself
-    bool member = true;                   // false: this node was evicted by the supervisor
-    bool authoritative_root = false;      // root in the supervisor's epoch view (no local marks)
-    std::uint64_t epoch_fingerprint = 0;  // fingerprint(epoch members, trees)
+    TreeView view;                       // routing view (members minus local dead)
+    std::uint64_t epoch = 0;             // supervisor epoch the members came from
+    std::uint64_t generation = 0;        // bumps on every swap (epoch or local rebuild)
+    std::vector<std::string> local_dead; // nodes this daemon removed itself
+    bool member = true;                  // false: this node was evicted by the supervisor
+    bool authoritative_root = false;     // root in the supervisor's epoch view (no local marks)
+    std::uint64_t epoch_fingerprint = 0; // fingerprint(epoch members, trees)
     int trees = 1;
     bool contains(const std::string& addr) const {
         return std::find(view.members.begin(), view.members.end(), addr) != view.members.end();
@@ -61,8 +66,7 @@ class TreeState {
     public:
     enum class Apply { applied, stale, not_member, invalid };
 
-    void init(const std::vector<std::string>& members, const std::string& my_addr, const int trees,
-              const std::uint64_t epoch = 0) {
+    void init(const std::vector<std::string>& members, const std::string& my_addr, const int trees, const std::uint64_t epoch = 0) {
         std::lock_guard<std::mutex> g(mtx_);
         me_ = my_addr;
         trees_ = trees;
@@ -82,7 +86,8 @@ class TreeState {
     // ignores addresses that are not in the current routing view.
     bool mark_dead(const std::string& addr) {
         std::lock_guard<std::mutex> g(mtx_);
-        if(!cur_ || addr == me_ || !cur_->contains(addr)) return false;
+        if(!cur_ || addr == me_ || !cur_->contains(addr))
+            return false;
         dead_.push_back(addr);
         rebuild_locked();
         return true;
@@ -92,8 +97,10 @@ class TreeState {
         std::lock_guard<std::mutex> g(mtx_);
         // Callers validate order/duplicates against the original address list
         // before calling (outside this lock); here only the cheap checks.
-        if(members.empty()) return Apply::invalid;
-        if(epoch <= epoch_) return Apply::stale;
+        if(members.empty())
+            return Apply::invalid;
+        if(epoch <= epoch_)
+            return Apply::stale;
         base_ = members;
         epoch_ = epoch;
         dead_.clear();
@@ -140,6 +147,6 @@ class TreeState {
     bool member_ = true;
 };
 
-}  // namespace CopperTree
+} // namespace CopperTree
 
-#endif  // COPPER_TREE_STATE_H
+#endif // COPPER_TREE_STATE_H

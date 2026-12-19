@@ -1,7 +1,12 @@
 #ifndef SERVER_LOCAL_CACHE_PROVIDER_H
 #define SERVER_LOCAL_CACHE_PROVIDER_H
 
-#include <memory>
+#include "../cache/abt_sync.h"
+#include "../cache/parent_readiness.h"
+#include "byte_vector_serialization.h" // bulk std::vector<std::byte> (wire-identical)
+#include "endpoint_cache.h"
+#include "leased_ptr.h"
+#include "tree_state.h"
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -15,6 +20,7 @@
 #include <fstream>
 #include <iostream>
 #include <iterator>
+#include <memory>
 #include <mutex>
 #include <queue>
 #include <sstream>
@@ -22,18 +28,12 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <thallium.hpp>
-#include "leased_ptr.h"
-#include "endpoint_cache.h"
-#include "tree_state.h"
-#include "../cache/abt_sync.h"
-#include "../cache/parent_readiness.h"
 #include <thallium/serialization/stl/pair.hpp>
 #include <thallium/serialization/stl/string.hpp>
 #include <thallium/serialization/stl/vector.hpp>
-#include "byte_vector_serialization.h"  // bulk std::vector<std::byte> (wire-identical)
 #include <thread>
-#include <unordered_map>
 #include <unistd.h>
+#include <unordered_map>
 #include <vector>
 
 #include "../aixlog.h"
@@ -113,10 +113,10 @@ class ServerLocalCacheProvider : public tl::provider<ServerLocalCacheProvider> {
     struct FailureReport {
         std::string failed_addr;
         std::string reason;
-        std::string detected_by;  // "forward" | "health_check"
+        std::string detected_by; // "forward" | "health_check"
         long long detected_at_ms;
         std::uint64_t generation;
-        std::string new_parent;   // "" when this node is now a root
+        std::string new_parent; // "" when this node is now a root
     };
     static inline std::mutex failure_reports_mtx;
     static inline std::vector<FailureReport> failure_reports;

@@ -229,6 +229,72 @@ int main() {
         std::printf("case C5: invalid Config sanitized, no overflow\n");
     }
 
+    // D: abandon hook (membership update removed this parent while waiting).
+    // D1: the prober stops within one probe interval of abandon() turning true,
+    //     returns false, and does NOT count a parent failure (the next caller on
+    //     the new parent is not failed via shared failure).
+    // D2: a caller queued on the gate also leaves promptly.
+    gate.reset();
+    nonresponding = true;
+    {
+        static std::atomic<bool> removed{false};
+        static long long prober_ms = -1, queued_ms = -1;
+        static int prober_ok = -1, queued_ok = -1, abandons = 0;
+        static std::atomic<int> d_done{0};
+        removed = false;
+        d_done = 0;
+        abandons = 0;
+        struct L {
+            static ParentReadiness::Hooks h() {
+                ParentReadiness::Hooks x = hooks();
+                x.abandon = [] { return removed.load(); };
+                x.on_abandon = [] { abandons++; };
+                return x;
+            }
+            static void prober(void*) {
+                ParentReadiness::Config c;
+                c.timeout_ms = 5000;
+                c.max_probe_timeout_ms = 50;
+                const long long t = now_ms();
+                prober_ok = ParentReadiness::ensure(gate, c, h()) ? 1 : 0;
+                prober_ms = now_ms() - t;
+                d_done++;
+            }
+            static void queued(void*) {
+                ABT_OK(ABT_thread_yield());
+                ParentReadiness::Config c;
+                c.timeout_ms = 5000;
+                const long long t = now_ms();
+                queued_ok = ParentReadiness::ensure(gate, c, h()) ? 1 : 0;
+                queued_ms = now_ms() - t;
+                d_done++;
+            }
+            static void remover(void*) {
+                abt_sleep_ms(200);
+                removed = true;
+                d_done++;
+            }
+        };
+        ABT_thread a, b, r;
+        ABT_OK(ABT_thread_create(pool, L::prober, nullptr, ABT_THREAD_ATTR_NULL, &a));
+        ABT_OK(ABT_thread_create(pool, L::queued, nullptr, ABT_THREAD_ATTR_NULL, &b));
+        ABT_OK(ABT_thread_create(pool, L::remover, nullptr, ABT_THREAD_ATTR_NULL, &r));
+        ABT_OK(ABT_thread_free(&a));
+        ABT_OK(ABT_thread_free(&b));
+        ABT_OK(ABT_thread_free(&r));
+        CHECK(d_done == 3 && prober_ok == 0 && queued_ok == 0 && abandons == 2);
+        CHECK(prober_ms >= 200 && prober_ms < 200 + 120); // one 50 ms probe + back-off at most, not the 5 s budget
+        CHECK(queued_ms < 200 + 120);
+        // no failure was recorded: a fresh caller (new parent, answers) is not shared-failed
+        nonresponding = false;
+        parent_ready_at = 0;
+        shared = 0;
+        ParentReadiness::Config c;
+        c.timeout_ms = 1000;
+        CHECK(ParentReadiness::ensure(gate, c, hooks()) && shared == 0);
+        std::printf("case D: abandoned wait left after %lld ms (queued %lld ms), no failure recorded\n", prober_ms, queued_ms);
+    }
+
     ABT_OK(ABT_finalize());
     std::printf("PASS: readiness gate bounded and non-blocking on a single execution stream\n");
     return 0;
