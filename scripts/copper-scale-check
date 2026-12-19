@@ -75,7 +75,9 @@ def remote_probe(
         'if [ "$mount_rc" -eq 0 ] && [ "$rpc_rc" -eq 0 ] && [ "$path_rc" -eq 0 ] && [ "$profile_rc" -eq 0 ]; then status=READY; else status=NOT_READY; fi; '
         'printf "COPPER_%s mount=%s rpc=%s path=%s profile=%s proc=%s\\n" "$status" '
         '"$([ "$mount_rc" -eq 0 ] && echo ok || echo missing)" '
-        '"$([ "$rpc_rc" -eq 0 ] && echo ok || echo missing)" '
+        # 126/127: the helper itself could not run (missing shared library, not
+        # executable). That is a broken build/environment, not a slow daemon.
+        '"$(case "$rpc_rc" in 0) echo ok;; 126|127) echo helper_broken;; *) echo missing;; esac)" '
         '"$([ "$path_rc" -eq 0 ] && echo ok || echo missing)" '
         '"$([ "$profile_rc" -eq 0 ] && echo ok || echo missing)" '
         '"$([ "$proc_rc" -eq 0 ] && echo ok || echo missing)"'
@@ -110,6 +112,12 @@ def parse_results(output, expected):
         fields = dict(FIELD_RE.findall(fields_text))
         if host not in expected or set(fields) - {"proc"} != {"mount", "rpc", "path", "profile"}:
             malformed.append(line)
+            continue
+        if fields["rpc"] == "helper_broken":
+            # Fail closed: a readiness helper that cannot run proves nothing about the
+            # daemon, so it must never turn into a hung/dropped node (9236419/20/21
+            # dropped all 16/512/1024 healthy daemons this way).
+            malformed.append(f"{host}: readiness RPC helper could not run (exit 126/127): {line.strip()}")
             continue
         results[host] = {"ready": state == "READY", **fields}
     return results, malformed

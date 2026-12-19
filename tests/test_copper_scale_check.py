@@ -408,6 +408,50 @@ exit 1
         self.assertLess(time.monotonic() - t, 6, out)
         self.assertIn("rpc=missing", out)
 
+    def test_unrunnable_rpc_helper_is_reported_not_classified_as_hung(self):
+        # 9236419/20/21: cu_fuse_probe could not load libabt.so.1 on the compute
+        # nodes (exit 127). Every daemon was healthy but showed rpc=missing proc=ok,
+        # so all were declared hung and dropped. A helper that cannot run must
+        # surface as its own failure, never as a node fault.
+        import importlib.machinery
+        import importlib.util
+
+        loader = importlib.machinery.SourceFileLoader("csc_broken", str(TOOL))
+        spec = importlib.util.spec_from_loader("csc_broken", loader)
+        csc = importlib.util.module_from_spec(spec)
+        loader.exec_module(csc)
+        broken = self.fakebin / "broken_probe"
+        self._write_executable(
+            broken, "#!/bin/bash\necho 'libabt.so.1: cannot open shared object file' >&2\nexit 127\n"
+        )
+        cmd = csc.remote_probe("/nonexistent-mnt", str(broken), "cxi://cxi0", 0, "/dev/null", "", "", 1, 1)
+        out = subprocess.run(cmd, shell=True, text=True, capture_output=True, timeout=20).stdout
+        self.assertIn("rpc=helper_broken", out)
+        failing = self.fakebin / "failing_probe"
+        self._write_executable(failing, "#!/bin/bash\nexit 1\n")
+        cmd = csc.remote_probe("/nonexistent-mnt", str(failing), "cxi://cxi0", 0, "/dev/null", "", "", 1, 1)
+        out = subprocess.run(cmd, shell=True, text=True, capture_output=True, timeout=20).stdout
+        self.assertIn("rpc=missing", out, "an RPC that runs and fails is still an ordinary not-ready answer")
+
+    def test_helper_broken_fails_closed_without_dropping_any_node(self):
+        self._write_executable(
+            self.fakebin / "clush",
+            """#!/bin/bash
+printf 'node-a: COPPER_NOT_READY mount=ok rpc=helper_broken path=ok profile=ok proc=ok\\\\n'
+printf 'node-b: COPPER_NOT_READY mount=ok rpc=helper_broken path=ok profile=ok proc=ok\\\\n'
+exit 1
+""",
+        )
+        result = self.run_tool("--hang-timeout", "0.01")
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn("readiness RPC helper could not run", result.stdout)
+        self.assertNotIn("daemon hung", result.stdout)
+        self.assertEqual(result.stdout.count("readiness attempt="), 1, "must stop at once, not wait out timeouts")
+        manifest = json.loads(self.manifest.read_text())
+        self.assertTrue(manifest["malformed"])
+        for node in manifest["nodes"].values():
+            self.assertFalse(any(k in node for k in ("hung", "daemon_gone", "no_answer")), node)
+
     def test_mount_check_never_stats_the_mount(self):
         # Below a dead startup parent a stat of the FUSE root blocks. The probe must
         # read the mount table only, so a hanging mountpoint/findmnt/stat cannot stop

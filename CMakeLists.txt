@@ -56,6 +56,15 @@ find_package(MPI REQUIRED)
 pkg_check_modules (MARGO REQUIRED IMPORTED_TARGET margo)
 pkg_check_modules (THALLIUM REQUIRED IMPORTED_TARGET thallium)
 
+# Embed the Mochi library directories (margo, thallium, argobots) as RPATH. The
+# readiness sweep runs cu_fuse_probe over clush in a non-login shell without the
+# build's modules; without this a build configured without a hand-passed
+# -DCMAKE_BUILD_RPATH cannot load libabt.so.1 there, every readiness RPC fails
+# and the launcher drops every daemon as hung (jobs 9236419/20/21).
+list(APPEND CMAKE_BUILD_RPATH ${MARGO_LIBRARY_DIRS} ${THALLIUM_LIBRARY_DIRS})
+list(REMOVE_DUPLICATES CMAKE_BUILD_RPATH)
+set(CMAKE_INSTALL_RPATH_USE_LINK_PATH ON)
+
 include_directories(${MPI_INCLUDE_PATH})
 include_directories(${MARGO_INCLUDE_DIRS})
 include_directories(${THALLIUM_INCLUDE_DIRS})
