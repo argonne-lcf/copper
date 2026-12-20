@@ -93,6 +93,7 @@ Platform-specific example scripts are provided under:
 
 - [examples/aurora_examples](./examples/aurora_examples)
 - [examples/frontier_examples](./examples/frontier_examples)
+- [examples/aurora_feature_examples](./examples/aurora_feature_examples): one Aurora job script per Copper feature (profiling, address-book discovery)
 
 ## Personal Environments
 

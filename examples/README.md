@@ -28,17 +28,11 @@ After build, the wrappers default to the staged facility address-book files in
 The source copies remain under `scripts/` and are copied into `build/` by the
 CMake post-build step.
 
-## Feature checks
+## Feature examples
 
-`features_examples/test6_plus_option_hang/plus_option_hang_check.sh` checks
-that `cu_fuse` does not hang while parsing `--plus`. Older builds looped forever
-on that option before writing any log. The check runs on a login node in about a
-second and needs no job, mount or network:
-
-```bash
-COPPER_ROOT=/path/to/copper examples/features_examples/test6_plus_option_hang/plus_option_hang_check.sh
-```
-
-It exits 0 when parsing finishes and 1 when `cu_fuse` is still running after
-`LIMIT_S` seconds (default 10). The unit test `tests/test_process_args.cpp`
-(ctest `process_args`) covers the same bug.
+[`aurora_feature_examples/`](./aurora_feature_examples) has one Aurora job
+script per Copper feature: a baseline run, three profiling levels, and
+address-book discovery. It also has a login-node check that `cu_fuse` does
+not hang on `--plus`. These scripts use the wrappers in `aurora_examples/`.
+See [its README](./aurora_feature_examples/README.md) for the full list,
+the launch options each script uses, and where its output goes.
