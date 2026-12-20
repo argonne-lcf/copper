@@ -28,12 +28,12 @@ what step 4 prints.
 ### `profiling_top_paths.sh`
 - **Launch options:** `-P -N 20`
 - **What it shows:** Profiling plus the 20 most used file paths on each node.
-- **Where to look:** `profiling/*/*-profiling_top_paths.csv`
+- **Where to look:** `profiling/*/*-profiling_top_paths.csv` (manifest `"mode": "bounded-admitted-set"`)
 
 ### `profiling_full_paths.sh`
 - **Launch options:** `-P -N 20 -A`
-- **What it shows:** Same as `profiling_top_paths.sh`, plus a record of every path seen. The record can get large at scale, so use it for debugging.
-- **Where to look:** `tables/*/*_table_cache_event.output`
+- **What it shows:** Keeps every path seen, not only the top 20. The files can get large at scale, so use it for debugging.
+- **Where to look:** `profiling/*/*-profiling_top_paths.csv` (manifest `"mode": "full-path"`)
 
 ### `address_book_discovery.sh`
 - **Launch options:** `-a discover -n cxi://cxi1`
@@ -45,7 +45,11 @@ what step 4 prints.
 - **What it shows:** Checks that `cu_fuse` does not hang while parsing `--plus`. Older builds looped forever on that option before writing any log. Needs no job, mount or network.
 - **Where to look:** exit code and output on the terminal
 
-All job output goes under `${LOGDIR}/<PBS job number>/`.
+All job output goes under `${LOGDIR}/<PBS job number>/`. Profiling writes
+two sets of files on each node: `profiling/pre-destroy/` (taken just before
+shutdown) and `profiling/final/` (the ones the aggregator reads). Each set
+has a `*-manifest.json` that records the profiling mode: `aggregate-only`
+for `-P`, `bounded-admitted-set` for `-N`, or `full-path` for `-A`.
 
 ## Running the job scripts
 
@@ -82,6 +86,9 @@ test your own build instead, set `COPPER_ROOT` after that line.
 The profiling scripts run `module load python` before
 `aggregate_profiling.py`, because the system `python3` on Aurora is 3.6 and
 the aggregator needs a newer version.
+
+Run one script per job. When we ran several of these scripts back to back
+inside one allocation, only the first launch produced profiling files.
 
 ## Running the login-node check
 

@@ -58,3 +58,5 @@ AGGREGATE=${AGGREGATE:-${COPPER_ROOT}/build/aggregate_profiling.py}
 python3 "${AGGREGATE}" "${JOB_OUT_DIR}" cluster
 echo "Top-path lists:"
 find "${JOB_OUT_DIR}/profiling" -name '*-profiling_top_paths.csv' | sort | head -20
+echo "Profiling mode recorded in each manifest (expect bounded-admitted-set):"
+grep -h '"mode"' "${JOB_OUT_DIR}"/profiling/final/*-manifest.json

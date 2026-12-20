@@ -6,9 +6,10 @@
 #PBS -k doe
 #PBS -l filesystems=flare
 
-# Example Aurora PBS workflow: Copper profiling with the top 20 paths (-N 20)
-# and also a record of every path seen (-A). The full record can be large
-# at scale; use it for debugging, not for routine runs.
+# Example Aurora PBS workflow: Copper profiling that keeps every path seen
+# (-A) instead of only the top 20 (-N 20). Paths are written to the same
+# *-profiling_top_paths.csv files, and the manifest reports mode "full-path".
+# The files can be large at scale; use this for debugging, not routine runs.
 #
 # Submit from this directory: qsub profiling_full_paths.sh
 
@@ -58,5 +59,5 @@ AGGREGATE=${AGGREGATE:-${COPPER_ROOT}/build/aggregate_profiling.py}
 python3 "${AGGREGATE}" "${JOB_OUT_DIR}" cluster
 echo "Top-path lists:"
 find "${JOB_OUT_DIR}/profiling" -name '*-profiling_top_paths.csv' | sort | head -20
-echo "Full-path records:"
-find "${JOB_OUT_DIR}/tables" -name '*_table_cache_event.output' | sort | head -20
+echo "Profiling mode recorded in each manifest (expect full-path):"
+grep -h '"mode"' "${JOB_OUT_DIR}"/profiling/final/*-manifest.json
