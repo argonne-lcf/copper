@@ -20,7 +20,7 @@ Platform Quick Reference
    * - Aurora
      - PBS
      - ``module load copper``
-     - ``cxi`` / ``cxi0``
+     - ``cxi://cxi0`` (``cxi``/``cxi0`` are pinned to it)
      - ``48,49,50,51``
    * - Frontier
      - Slurm
@@ -35,10 +35,28 @@ Platform-specific wrappers are used on each system:
 
 .. code-block:: bash
 
-   launch_copper_aurora.sh   [-d log_dir_base] [-v CU_FUSE_MNT_VIEWDIR]
+   launch_copper_aurora.sh   [-d log_dir_base] [-v CU_FUSE_MNT_VIEWDIR] [options]
    stop_copper_aurora.sh     [-d log_dir_base] [-v CU_FUSE_MNT_VIEWDIR]
-   launch_copper_frontier.sh [-d log_dir_base] [-v CU_FUSE_MNT_VIEWDIR]
+   launch_copper_frontier.sh [-d log_dir_base] [-v CU_FUSE_MNT_VIEWDIR] [options]
    stop_copper_frontier.sh   [-d log_dir_base] [-v CU_FUSE_MNT_VIEWDIR]
+
+``launch_copper_aurora.sh -h`` prints every option. Besides the profiling and
+address-book options, the production launchers take readiness options (``-R``,
+``-B``, ``-p``), node-failure options (``-U``, ``-C``, ``-W``) and, on Aurora,
+startup hang/drop options (``-D``, ``-G``); see
+:doc:`operations_node_failure_and_hangs`.
+
+Aurora network endpoint
+^^^^^^^^^^^^^^^^^^^^^^^
+
+Aurora nodes have 8 CXI NICs. Both Aurora launchers turn ``cxi`` / ``cxi0``
+into ``cxi://cxi0`` and ``cxiN`` into ``cxi://cxiN`` before starting
+``cu_fuse``. With a bare ``cxi`` endpoint Mercury binds any one of the NICs per
+daemon (``cxi0``, ``cxi1`` and ``cxi2`` were all observed on one node across
+relaunches in one job); a daemon whose address is not in the address-book
+column then aborts with ``unable to find addr in tree segments - Possible
+address book changed`` and the mount is left as ``Transport endpoint is not
+connected``.
 
 Aurora Build Notes
 ------------------
@@ -86,6 +104,11 @@ The Aurora example scripts are available in:
 - ``examples/aurora_examples/stop_copper_aurora.sh``
 - ``examples/aurora_examples/simple_with_copper.sh``
 - ``examples/aurora_examples/simple_without_copper.sh``
+
+One job script per Copper feature (baseline import, aggregate / top-path /
+full-path profiling, address-book discovery and a ``--plus`` parsing check) is
+in ``examples/aurora_feature_examples/``; its README lists the launch options,
+outputs and pass checks of each script.
 
 These Aurora example wrappers are standalone and use PBS-oriented launch logic.
 They are intended to be readable and adaptable without depending on the

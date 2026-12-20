@@ -21,7 +21,8 @@ Additional documentation is available in the local
 - [Environment Path Analysis](./docs/source/operations_environment_path_analysis.rst)
 - [Metadata ENOENT TTL Evaluation](./docs/source/operations_metadata_enoent_ttl_evaluation.rst)
 - [Examples Catalog](./examples/README.md)
-- [Copper 1.0 Release Notes](./COPPER_1_0_RELEASE_NOTES.md)
+- [Node Failures and Hung Daemons](./docs/source/operations_node_failure_and_hangs.rst)
+- [Release Notes](./RELEASE_NOTES.md)
 
 ![Copper overlay tree](./docs/source/tree.gif)
 
@@ -169,9 +170,19 @@ launch_copper_frontier.sh
 [-b physcpubind]                # CPU cores where each cu_fuse process should run
 [-F facility_address_book]      # Path to the facility address book file
 [-a address_book_source]        # facility / discover
-[-n net_type]                   # Network endpoint selector
+[-n net_type]                   # Network endpoint selector (Aurora: cxi/cxi0 -> cxi://cxi0)
 [-v CU_FUSE_MNT_VIEWDIR]        # Mount path where Copper is exposed
+[-R readiness_timeout]          # Readiness barrier timeout in seconds
+[-B readiness_backoff]          # Readiness re-check interval in seconds
+[-p exact_probe_path]           # Path every node must read before the job proceeds
+[-U 0|1]                        # Launch only on nodes that pass a health check (default 1)
+[-C health_check_interval_s]    # Daemon ancestor health checks (default 120, 0 = off)
+[-W min_healthy_nodes]          # Fewest nodes Copper may run on (default 1)
+[-D 0|1]                        # Aurora: drop hung/failed daemons and continue (default 1)
+[-G hang_timeout_s]             # Aurora: seconds without a readiness answer = hung (default 120)
 ```
+
+The full option list is printed by `launch_copper_aurora.sh -h`.
 
 ## Building Copper
 
@@ -210,3 +221,57 @@ Expected build artifacts include:
 - `build/stop_copper_frontier.sh`
 - `build/olcf_frontier_copper_addressbook.txt`
 - `build/alcf_aurora_copper_addressbook.txt`
+
+## Running the Tests
+
+```bash
+cmake -S . -B build && cmake --build build -j       # tests build by default (BUILD_TESTING)
+ctest --test-dir build --output-on-failure
+uvx ruff check .                       # Python lint, settings in ruff.toml
+```
+
+Standalone Mochi/Thallium experiments, the address-book helper and the
+multi-node node-failure test are in [`tests/auxiliary/`](./tests/auxiliary/README.md).
+
+## Hung and Failed Nodes
+
+On a large allocation a few nodes can be bad: a daemon hangs in network setup,
+crashes, or a node stops answering. Copper now keeps going on the healthy nodes
+instead of failing the whole job. This is on by default in
+`launch_copper_aurora.sh`; you do not need to change your job script.
+
+What happens:
+
+1. **Before launch** each allocated node is health-checked and Copper starts
+   only on the healthy ones (`-U 1`).
+2. **During startup** a daemon that is alive but has not answered the
+   readiness RPC for `-G` seconds (default 120) is declared hung. Hung,
+   crashed and unreachable daemons are stopped and their mounts detached; the
+   remaining nodes rebuild the tree without them and readiness is checked
+   again (`-D 1`).
+3. **While the job runs** each daemon checks its parents every `-C` seconds
+   (default 120). If a parent dies, the node logs `NODE_FAILURE`, rebuilds its
+   tree from the healthy nodes and retries; if no parent is left it reads the
+   file from the filesystem directly.
+
+How to use it:
+
+```bash
+# defaults: prefilter on, hang timeout 120 s, drop and continue
+launch_copper_aurora.sh -d "${LOGDIR}" -v "${MY_COPPER_MOUNT}"
+
+# require at least 1000 healthy nodes, declare a daemon hung after 60 s
+launch_copper_aurora.sh -W 1000 -G 60 -d "${LOGDIR}" -v "${MY_COPPER_MOUNT}"
+
+# old behaviour: any daemon that is not ready fails the launch
+launch_copper_aurora.sh -D 0 -d "${LOGDIR}" -v "${MY_COPPER_MOUNT}"
+```
+
+Run the workload only on the nodes where Copper is mounted:
+`${LOGDIR}/<jobid>/logs/node_file.txt` is rewritten to hold just those hosts
+(pass it as the `mpiexec --hostfile`). Hosts skipped by the health check are in
+`logs/excluded-unhealthy-hosts.txt` and hosts dropped at startup in
+`logs/dropped-at-startup-hosts.txt`. The launch exits non-zero if fewer than
+`-W` nodes are ready. Runtime failures are
+reported as `NODE_FAILURE` lines in the Copper logs
+(`grep NODE_FAILURE ${LOGDIR}/<jobid>/logs/*-output.log`).

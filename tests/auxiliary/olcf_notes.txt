@@ -11,11 +11,11 @@ Recommended local commands:
    - `sh ./build.sh`
 
 2. Build only the standalone test binaries:
-   - `cd /lustre/orion/proj-shared/ums046/copper-changes/version9-production/copper/copper-tests`
+   - `cd /lustre/orion/proj-shared/ums046/copper/tests/auxiliary`
    - `./build.sh`
 
 3. Build only the address-book discovery helper:
-   - `cd /lustre/orion/proj-shared/ums046/copper-changes/version9-production/copper/copper-tests/copper-get-addressbook`
+   - `cd /lustre/orion/proj-shared/ums046/copper/tests/auxiliary/copper-get-addressbook`
    - `./compile_thallium_addressbook.sh`
 
 4. Check the helper output on an allocation:

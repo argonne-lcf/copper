@@ -689,7 +689,6 @@ def main(argv=None):
         return 1
     aggregate_files = [str(bundle.aggregate) for bundle, _, _, _ in validated_bundles]
     operations_files = [str(bundle.operations) for bundle, _, _, _ in validated_bundles]
-    top_paths_files = [str(bundle.top_paths) for bundle, _, _, _ in validated_bundles]
 
     if not aggregate_files or not operations_files:
         print(f"failed to find profiling csv files under: {search_dir}")

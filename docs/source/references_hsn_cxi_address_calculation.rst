@@ -82,7 +82,7 @@ Local Source and Tooling
 
 The collector and related tooling live under:
 
-- ``copper-tests/copper-get-addressbook/``
+- ``tests/auxiliary/copper-get-addressbook/``
 
 In particular:
 

@@ -1,11 +1,11 @@
 #!/bin/bash
-# Build the standalone copper-tests tree.
+# Build the standalone auxiliary test tree (tests/auxiliary).
 # Expected usage:
 #   1. load the site compiler/MPI/Mochi environment
 #   2. run `./build.sh`
 # Optional environment overrides:
 #   BUILD_TYPE=Debug
-#   BUILD_DIR=/tmp/copper-tests-build
+#   BUILD_DIR=/tmp/copper-aux-tests-build
 #   CMAKE_ARGS="-DCMAKE_VERBOSE_MAKEFILE=ON"
 
 set -euo pipefail
@@ -26,4 +26,4 @@ cmake -S "${SOURCE_DIR}" -B "${BUILD_DIR}" \
 
 cmake --build "${BUILD_DIR}" -j "${BUILD_JOBS:-4}"
 
-echo "Built copper-tests into ${BUILD_DIR}"
+echo "Built auxiliary tests into ${BUILD_DIR}"

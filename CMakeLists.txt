@@ -118,7 +118,7 @@ target_link_libraries(${MEMBERSHIP_PROJECT_NAME} PRIVATE PkgConfig::MARGO PkgCon
 
 set(ADDRESSBOOK_DISCOVERY_PROJECT_NAME list_cxi_hsn_thallium)
 set(ADDRESSBOOK_DISCOVERY_SOURCE
-    "${CMAKE_CURRENT_SOURCE_DIR}/copper-tests/copper-get-addressbook/list_cxi_hsn_thallium.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/tests/auxiliary/copper-get-addressbook/list_cxi_hsn_thallium.cpp"
 )
 if(EXISTS "${ADDRESSBOOK_DISCOVERY_SOURCE}")
     add_executable(${ADDRESSBOOK_DISCOVERY_PROJECT_NAME} ${ADDRESSBOOK_DISCOVERY_SOURCE})

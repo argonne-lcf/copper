@@ -23,8 +23,10 @@ Priority Areas
 #. Expand support for mutation-oriented operations such as ``write``,
    ``unlink``, ``rename``, ``mkdir``, ``rmdir``, ``symlink``, ``statfs``,
    ``fsync``, ``flush``, and ``mmap``.
-#. Strengthen failure detection and recovery, including restart handling and
-   degraded-execution scenarios.
+#. Extend failure handling beyond node loss: node failure, startup hang
+   detection and runtime tree rebuild are done (see
+   :doc:`operations_node_failure_and_hangs`); restarting a dropped node back
+   into a running tree is not.
 #. Add PBS integration for launch, staging, and operational workflows.
 #. Integrate with higher-level workflow tools used in production pipelines.
 #. Continue refining platform-specific examples and operational automation for

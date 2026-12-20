@@ -115,4 +115,8 @@ used above are:
 - `-A`: also record every path. Also turns on profiling.
 - `-I <s>`: write a profiling snapshot every `s` seconds.
 - `-a facility|discover`: where the address book comes from.
-- `-n <net>`: network interface, for example `cxi://cxi1`.
+- `-n <net>`: network interface, for example `cxi://cxi1`. The default is
+  `cxi://cxi0`; a bare `cxi` or `cxiN` is pinned to `cxi://cxi0` / `cxi://cxiN`
+  so every daemon's address is in the address book. Without the pin, Mercury
+  could pick a different NIC per daemon and the mount failed with
+  `Transport endpoint is not connected`.

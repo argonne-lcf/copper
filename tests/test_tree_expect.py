@@ -1,4 +1,4 @@
-"""Behavioural tests for copper-tests/test5-node-failure/tree_expect.py, the
+"""Behavioural tests for tests/auxiliary/test5-node-failure/tree_expect.py, the
 expected-tree oracle used by the Aurora node-failure scale run."""
 
 import importlib.util
@@ -10,7 +10,7 @@ import unittest
 from contextlib import redirect_stdout
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
-spec = importlib.util.spec_from_file_location("tree_expect", ROOT / "copper-tests/test5-node-failure/tree_expect.py")
+spec = importlib.util.spec_from_file_location("tree_expect", ROOT / "tests/auxiliary/test5-node-failure/tree_expect.py")
 assert spec is not None and spec.loader is not None
 te = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(te)

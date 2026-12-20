@@ -36,6 +36,7 @@ and path usage.
 
    operations_metadata_enoent_ttl_evaluation
    operations_registration_and_scaling
+   operations_node_failure_and_hangs
    operations_production_notes
    operations_future_work
 

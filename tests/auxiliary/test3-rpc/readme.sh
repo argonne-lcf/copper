@@ -1,7 +1,7 @@
 #!/bin/bash
 # Quick command note for the minimal RPC example.
 # Expected usage after the site environment is already loaded:
-#   cd .../copper-tests
+#   cd .../copper/tests/auxiliary
 #   ./build.sh
 #   srun -N 1 --ntasks-per-node=1 build/server_rpc &
 #   build/client_rpc <server_addr> <bytes>

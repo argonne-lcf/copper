@@ -52,7 +52,7 @@ say "NN=$NN COPPER_ROOT=$COPPER_ROOT HC=$HC RTO=$RTO TREES=$TREES python3=$(comm
 ( cd "$COPPER_ROOT" && git log --oneline -1 ) | tee "$RUN/raw/commit.txt"
 md5sum "$COPPER_ROOT"/build/{cu_fuse,cu_fuse_probe,cu_fuse_shutdown,cu_fuse_membership} "$COPPER_ROOT"/build/{launch_copper_aurora.sh,stop_copper_aurora.sh} "$COPPER_ROOT"/scripts/{auxiliary_shutdown.py,copper-scale-check} | tee "$RUN/md5.txt"
 VIEW=/tmp/$USER/copper-nf
-TE=$COPPER_ROOT/copper-tests/test5-node-failure/tree_expect.py
+TE=$COPPER_ROOT/tests/auxiliary/test5-node-failure/tree_expect.py
 # PROBE_SRC: a directory on Lustre whose torch/__init__.py is the readiness probe path.
 : "${PROBE_SRC:?set PROBE_SRC to the torch install read through Copper (contains torch/__init__.py)}"
 SRC=$PROBE_SRC
@@ -67,7 +67,7 @@ nodes_with_dead=$RUN/nodes_with_dead.txt
 { cat "$PBS_NODEFILE"; echo x9999c9s9b9n9.hsn.cm.aurora.alcf.anl.gov; } > "$nodes_with_dead"
 LOG=$RUN/copper; JD=$LOG/$JOBID
 # ---- debug for daemons stuck in startup (seen at 512/1024: endpoint_resolution cxi://cxi0 never returns)
-source "$COPPER_ROOT/copper-tests/test5-node-failure/stuck_debug.sh"
+source "$COPPER_ROOT/tests/auxiliary/test5-node-failure/stuck_debug.sh"
 mkdir -p "$RUN/debug"
 export FI_LOG_LEVEL=${FI_LOG_LEVEL:-warn}   # forwarded to daemons by the launcher (FI_*); lands in each output.log
 say "debug: FI_LOG_LEVEL=$FI_LOG_LEVEL; pre-launch cxi census"

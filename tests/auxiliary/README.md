@@ -1,8 +1,9 @@
-# Copper Tests
+# Auxiliary Tests
 
-This directory keeps small standalone Mochi/Thallium experiments that are
-useful when validating pieces of the Copper runtime without launching the full
-filesystem stack.
+Tests that are not part of the CTest suite in `tests/` (moved here from the old
+top-level `copper-tests/`): small standalone Mochi/Thallium experiments for
+validating pieces of the runtime without the full filesystem stack, the
+address-book discovery helper source, and multi-node job scripts.
 
 ## Main Areas
 
@@ -16,14 +17,19 @@ filesystem stack.
 - `test4-rdma/`
   - minimal bulk RDMA example
 - `copper-get-addressbook/`
-  - local helper used by Copper discover-address mode
+  - `list_cxi_hsn_thallium.cpp`, the helper used by discover address-book mode
+    (built by the top-level CMake as `build/list_cxi_hsn_thallium`)
+- `test5-node-failure/`
+  - PBS jobs for the node-failure feature: healthy-node prefilter, SIGKILL of a
+    parent during the job, health-check detection and the expected rebuilt
+    tree (`tree_expect.py`, unit-tested in CTest as `tree_expect_oracle`)
 
 ## Build
 
 Load the site compiler/MPI/Mochi environment first, then run:
 
 ```bash
-cd /lustre/orion/proj-shared/ums046/copper-changes/copper/copper-tests
+cd /path/to/copper/tests/auxiliary
 ./build.sh
 ```
 
@@ -31,7 +37,7 @@ Optional environment overrides:
 
 ```bash
 BUILD_TYPE=Debug ./build.sh
-BUILD_DIR=/tmp/copper-tests-build ./build.sh
+BUILD_DIR=/tmp/copper-aux-tests-build ./build.sh
 BUILD_JOBS=8 ./build.sh
 ```
 
@@ -62,7 +68,7 @@ The runtime launch wrappers default to those build-staged copies.
 Build just the helper:
 
 ```bash
-cd /lustre/orion/proj-shared/ums046/copper-changes/copper/copper-tests/copper-get-addressbook
+cd /path/to/copper/tests/auxiliary/copper-get-addressbook
 ./compile_thallium_addressbook.sh
 ```
 

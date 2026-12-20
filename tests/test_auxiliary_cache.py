@@ -1,4 +1,8 @@
-import json, subprocess, sys, tempfile, unittest
+import json
+import subprocess
+import sys
+import tempfile
+import unittest
 from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT/'scripts/get_copper_stats_ioctl/summarize_cache_usage.py'

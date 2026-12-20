@@ -10,7 +10,7 @@ This directory contains the local `version9-production` copy of the
   - records IPv4 and MAC data
   - tries to create Thallium CXI endpoints and prints them in a table
 - `compile_thallium_addressbook.sh`
-  - builds only the helper through the local `copper-tests` CMake tree
+  - builds only the helper through the local `tests/auxiliary` CMake tree
 - `run_thallium_addressbook.pbs`
   - PBS example that builds if needed and runs one rank per node
 - `run_thallium_addressbook.slurm`
@@ -21,7 +21,7 @@ This directory contains the local `version9-production` copy of the
 After loading the site MPI/Mochi toolchain:
 
 ```bash
-cd /lustre/orion/proj-shared/ums046/copper-changes/version9-production/copper/copper-tests/copper-get-addressbook
+cd /lustre/orion/proj-shared/ums046/copper/tests/auxiliary/copper-get-addressbook
 ./compile_thallium_addressbook.sh
 ```
 

@@ -6,6 +6,15 @@ documentation set. The goal here is to retain the substantive findings in
 production documentation tone instead of pointing readers only to raw report
 paths.
 
+Node-Failure and Scale Evaluations (2026-12)
+--------------------------------------------
+
+Aurora runs of ``16df0e1`` at 16, 512 and 1024 nodes passed every readiness
+and workload check (512 nodes: 21 PASS, 0 FAIL). The earlier 512-node scale
+work cut stop time from 1285 s to 6.6 s and readiness from 76.5 s to 42.2 s
+(job 9174991). See :doc:`operations_node_failure_and_hangs` and
+``docs/changes/scale-launch-and-stop.md``.
+
 Profiling Evaluations
 ---------------------
 

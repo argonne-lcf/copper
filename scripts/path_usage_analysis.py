@@ -51,7 +51,10 @@ def load_inventory(path, db, roots):
 
 
 def walk_inventory(args, db):
-    import datetime, math, stat, time
+    import datetime
+    import math
+    import stat
+    import time
     if not args.usage_root or not args.save_inventory:
         raise ValueError('--walk requires explicit --usage-root and --save-inventory')
     if args.max_entries <= 0 or args.max_depth < 0 or not math.isfinite(args.max_seconds) or args.max_seconds <= 0:

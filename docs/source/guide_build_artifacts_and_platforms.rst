@@ -67,5 +67,5 @@ Local Reference Files
 - ``docs/source/guide_build_and_run.rst``
 - ``scripts/olcf_frontier_copper_addressbook.txt``
 - ``scripts/alcf_aurora_copper_addressbook.txt``
-- ``copper-tests/copper-get-addressbook/list_cxi_hsn_thallium.cpp``
-- ``copper-tests/README.md``
+- ``tests/auxiliary/copper-get-addressbook/list_cxi_hsn_thallium.cpp``
+- ``tests/auxiliary/README.md``

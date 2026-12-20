@@ -74,6 +74,7 @@ Launch Example
 Platform-specific launch examples are also provided under:
 
 - ``examples/aurora_examples``
+- ``examples/aurora_feature_examples`` (one script per feature)
 - ``examples/frontier_examples``
 
 Personal Conda Environments
@@ -132,3 +133,25 @@ facility files:
 
 The source copies remain under ``scripts/`` and are copied into ``build/``
 after compilation.
+
+Node Failures and Hung Daemons
+------------------------------
+
+The launchers start Copper only on nodes that pass a health check, and the
+Aurora launcher drops daemons that hang or fail during startup so the job
+proceeds on the survivors. Running daemons rebuild the tree around a dead
+parent. See :doc:`operations_node_failure_and_hangs`.
+
+Tests
+-----
+
+.. code-block:: bash
+
+   cmake -S . -B build && cmake --build build -j
+   ctest --test-dir build --output-on-failure
+   uvx ruff check .
+
+``-DCOPPER_BUILD_RUNTIME=OFF`` builds only the dependency-light tests (no
+Mochi or FUSE needed). Standalone Mochi/Thallium experiments, the address-book
+helper source and the multi-node node-failure job scripts are under
+``tests/auxiliary/``.

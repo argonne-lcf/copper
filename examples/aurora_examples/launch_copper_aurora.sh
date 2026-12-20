@@ -19,7 +19,8 @@ profile_paths_full=0
 profile_snapshot_interval_s=0
 sleeptime=10
 physcpubind="48,49,50,51" # Aurora service cores for copper 
-net_type="cxi"            # Aurora endpoint cxi points to "cxi://cxi1"
+net_type="cxi://cxi0"     # Pin the NIC: bare "cxi" lets each daemon bind any of the 8 NICs, so its
+                          # address need not match the cxi0 column of the address book
 
 while getopts "l:t:d:T:M:E:PN:AI:s:b:F:a:n:v:" opt; do
   case ${opt} in
@@ -42,6 +43,15 @@ while getopts "l:t:d:T:M:E:PN:AI:s:b:F:a:n:v:" opt; do
     \? ) echo "Usage: cmd [-l log_level 0-5] [-t log_type] [-d log_dir_base] [-T trees] [-M max_cacheable_byte_size] [-E md_enoent_ttl_ms] [-P enable_profile_metrics] [-N profile_top_n] [-A profile_paths_full] [-I profile_snapshot_interval_s] [-s sleeptime] [-b physcpubind] [-F facility_address_book] [-a address_book_source(facility|discover)] [-n net_type] [-v CU_FUSE_MNT_VIEWDIR]" ;;
   esac
 done
+
+# Aurora nodes have 8 CXI NICs. With a bare "cxi" endpoint Mercury picks one per
+# daemon (cxi0, cxi1, cxi2 were all seen on one node across relaunches), and a
+# daemon whose address is not in the address book aborts in get_my_tree_segment.
+# Pin cxi/cxi0 to cxi://cxi0 and cxiN to cxi://cxiN.
+case "${net_type}" in
+  cxi|cxi0) net_type="cxi://cxi0" ;;
+  cxi[1-7]) net_type="cxi://${net_type}" ;;
+esac
 
 job_id=${PBS_JOBID%%.*}
 log_dir=${log_dir%/}/${job_id}

@@ -1,8 +1,15 @@
+# Ruff settings for every Python file in the repository (scripts/, tests/,
+# docs/source/conf.py). Ruff reads this file from the repository root.
+#   uvx ruff check .
 line-length = 120
 target-version = "py38"
+extend-exclude = ["build", "docs/_build"]
 
 [lint]
 select = ["E", "F", "W"]
+# The existing scripts and tests use one-line `if x: y` and `a; b` forms and
+# long string literals. Pyflakes (F) and whitespace (W) checks stay on.
+ignore = ["E501", "E701", "E702"]
 
 [format]
 quote-style = "preserve"
