@@ -339,6 +339,24 @@ def run_sweep(args):
     return completed.stdout
 
 
+class ProbeClock:
+    """Monotonic time minus the time spent scanning registration logs.
+
+    The hang timeout measures how long a daemon has been silent to probes; a
+    slow log scan between two sweeps is not evidence against the daemon.
+    """
+
+    def __init__(self, now=time.monotonic):
+        self._now = now
+        self._excluded = 0.0
+
+    def exclude(self, seconds):
+        self._excluded += max(0.0, seconds)
+
+    def now(self):
+        return self._now() - self._excluded
+
+
 class DeadHostClassifier:
     """Decides which missing hosts will never become ready.
 
@@ -349,7 +367,11 @@ class DeadHostClassifier:
                        (reason names the fatal signal when the daemon left one;
                        seen at 1024 nodes, job 9214016, where the daemon vanished
                        inside Mercury init without logging anything);
-      hung:            process alive but no RPC answer for --hang-timeout;
+      hung:            process alive but no RPC answer for --hang-timeout of
+                       probe time, on at least 2 sweeps. Probe time excludes
+                       the registration-log scan: a slow scan of a busy Lustre
+                       once made every briefly silent daemon look hung at once
+                       (job 9241507: one 587 s scan, 50 live daemons dropped).
       no_answer:       no result line at all on 2 sweeps (host/ssh hung or
                        unreachable: an unexplained host).
     Hosts that are only slow keep being polled until the deadline.
@@ -361,10 +383,12 @@ class DeadHostClassifier:
         self.args = args
         self.gone_streak = {}  # consecutive sweeps with no daemon process and no RPC answer
         self.silent_streak = {}  # consecutive sweeps with no result line at all
-        self.rpc_silent_since = {}  # first sweep of the current run of rpc=missing, proc=ok
+        self.rpc_silent_since = {}  # probe clock at the first sweep of the current rpc=missing, proc=ok run
+        self.rpc_silent_sweeps = {}  # sweeps in that run
         self.dead = {}  # host -> (kind, reason)
 
     def observe(self, missing, results, sweep_started):
+        """sweep_started is on the probe clock (see ProbeClock), not wall time."""
         for host in missing:
             r = results.get(host)
             self.silent_streak[host] = self.silent_streak.get(host, 0) + 1 if r is None else 0
@@ -373,8 +397,10 @@ class DeadHostClassifier:
             self.gone_streak[host] = self.gone_streak.get(host, 0) + 1 if gone else 0
             if r.get("proc") == "ok" and r.get("rpc") == "missing":
                 self.rpc_silent_since.setdefault(host, sweep_started)
+                self.rpc_silent_sweeps[host] = self.rpc_silent_sweeps.get(host, 0) + 1
             else:
                 self.rpc_silent_since.pop(host, None)
+                self.rpc_silent_sweeps.pop(host, None)
 
     def _declare(self, host, kind, reason, label):
         self.dead[host] = (kind, reason)
@@ -398,24 +424,30 @@ class DeadHostClassifier:
                 "host not answering",
             )
         since = self.rpc_silent_since.get(host)
-        if self.args.hang_timeout and since is not None and now - since >= self.args.hang_timeout:
+        if (
+            self.args.hang_timeout
+            and since is not None
+            and self.rpc_silent_sweeps.get(host, 0) >= self.STREAK
+            and now - since >= self.args.hang_timeout
+        ):
             return (
                 "hung",
                 (
                     "cu_fuse process alive but no readiness RPC answer for "
-                    f"{int(now - since)} s (hang timeout {int(self.args.hang_timeout)} s)"
+                    f"{int(now - since)} s of probing over {self.rpc_silent_sweeps[host]} sweeps "
+                    f"(hang timeout {int(self.args.hang_timeout)} s)"
                 ),
                 "daemon hung on",
             )
         return None
 
-    def classify(self, missing):
+    def classify(self, missing, now):
+        """now is on the same probe clock as observe()."""
         args = self.args
         for host, reason in failed_daemons(args.registration_dir, missing, args.registration_since_epoch).items():
             if host not in self.dead:
                 self._declare(host, "startup_failure", reason, "daemon startup failed on")
         fatal = fatal_reasons(args.registration_dir, missing, args.registration_since_epoch)
-        now = time.monotonic()
         for host in missing:
             if host not in self.dead:
                 verdict = self._verdict(host, fatal, now)
@@ -478,9 +510,11 @@ def main(argv=None):
     registration_cache = {}
     timings = []
     classifier = DeadHostClassifier(args)
+    probe_clock = ProbeClock()
     while True:
         attempt += 1
         t_probe = time.monotonic()
+        sweep_started = probe_clock.now()
         output = run_sweep(args)
         t_parse = time.monotonic()
         results, malformed = parse_results(output, set(hosts))
@@ -495,6 +529,7 @@ def main(argv=None):
                 "registration_telemetry_s": round(time.monotonic() - t_reg, 3),
             }
         )
+        probe_clock.exclude(time.monotonic() - t_reg)
         for host in hosts:
             if host in results:
                 results[host]["registration_us"] = registrations.get(host)
@@ -510,8 +545,8 @@ def main(argv=None):
             break
         if not missing:
             break
-        classifier.observe(missing, results, t_probe)
-        classifier.classify(missing)
+        classifier.observe(missing, results, sweep_started)
+        classifier.classify(missing, probe_clock.now())
         classifier.annotate(results)
         if classifier.only_dead_or_blocked(missing, results):
             break

@@ -2,11 +2,14 @@
 #include "../fs/error_status.h"
 #include "../fs/blocking_offload.h"
 #include "root_storage.h"
+#include "../cache/bounded_wait.h"
 
 #include <algorithm>
 #include <cassert>
 #include <functional>
 #include <optional>
+#include <thread>
+#include <abt.h>
 
 #include "../metric/profiling.h"
 
@@ -72,6 +75,38 @@ long long parent_ready_deadline_ms() {
            Constants::parent_ready_timeout_ms;
 }
 
+void storage_wait_step(const tl::engine& engine, int attempt);
+long long tree_now_ms();
+void abandon_forward(const tl::engine& engine, std::shared_ptr<tl::async_response> response);
+
+// Health checks call this from a plain OS thread, RPC handlers from ULTs:
+// Argobots yield/sleep only work on a ULT, so an external thread sleeps.
+void bounded_wait_step(const tl::engine& engine, const int attempt) {
+    ABT_unit_type type = ABT_UNIT_TYPE_EXT;
+    if(ABT_self_get_type(&type) == ABT_SUCCESS && type == ABT_UNIT_TYPE_THREAD)
+        storage_wait_step(engine, attempt);
+    else
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+}
+
+// One rpc_is_ready call bounded on Copper's own clock (see bounded_wait.h):
+// returns the reply, rethrows Thallium errors/timeouts, and throws if Mercury
+// never completes the call, after abandoning it to a reaper ULT.
+bool rpc_is_ready_bounded(const tl::engine& engine, const tl::provider_handle& ph, const long long timeout_ms) {
+    const auto outcome = BoundedWait::rpc_bounded(
+    [&] {
+        return std::make_shared<tl::async_response>(
+        ServerLocalCacheProvider::rpc_is_ready.on(ph).timed_async(std::chrono::milliseconds(timeout_ms)));
+    },
+    [&](std::shared_ptr<tl::async_response> r) { abandon_forward(engine, std::move(r)); }, timeout_ms,
+    [] { return tree_now_ms(); }, [&](const int attempt) { bounded_wait_step(engine, attempt); });
+    if(!outcome.received)
+        throw std::runtime_error("rpc_is_ready not completed by Mercury " +
+                                 std::to_string(timeout_ms + BoundedWait::grace_ms(timeout_ms)) +
+                                 " ms after a " + std::to_string(timeout_ms) + " ms timed call; abandoned");
+    return outcome.value;
+}
+
 bool ensure_parent_provider_ready(const tl::engine& engine,
                                   const tl::endpoint& parent_endpoint,
                                   const std::string& parent_addr,
@@ -84,8 +119,7 @@ bool ensure_parent_provider_ready(const tl::engine& engine,
     // tl::timeout, a std::exception).
     hooks.probe = [&](const long long timeout_ms) {
         try {
-            const bool ready = ServerLocalCacheProvider::rpc_is_ready.on(parent_ph)
-                                   .timed(std::chrono::milliseconds(timeout_ms));
+            const bool ready = rpc_is_ready_bounded(engine, parent_ph, timeout_ms);
             return ready ? ParentReadiness::Probe::ready : ParentReadiness::Probe::not_ready;
         } catch(const std::exception& ex) {
             LOG(WARNING, RPC_METADATA_TAG) << "parent readiness probe failed for path " << path_string
@@ -231,7 +265,7 @@ std::unique_ptr<tl::endpoint> lookup_peer(const tl::engine& engine, const std::s
 bool probe_alive(const tl::endpoint& ep, const int timeout_ms, std::string* error) {
     try {
         const tl::provider_handle ph(ep, ServerLocalCacheProvider::provider_id);
-        (void)static_cast<bool>(ServerLocalCacheProvider::rpc_is_ready.on(ph).timed(std::chrono::milliseconds(timeout_ms)));
+        (void)rpc_is_ready_bounded(ep.get_engine(), ph, timeout_ms);
         return true;
     } catch(const std::exception& ex) {
         if(error)

@@ -433,6 +433,144 @@ exit 1
         out = subprocess.run(cmd, shell=True, text=True, capture_output=True, timeout=20).stdout
         self.assertIn("rpc=missing", out, "an RPC that runs and fails is still an ordinary not-ready answer")
 
+    @staticmethod
+    def _load_tool(name):
+        import importlib.machinery
+        import importlib.util
+
+        loader = importlib.machinery.SourceFileLoader(name, str(TOOL))
+        spec = importlib.util.spec_from_loader(name, loader)
+        module = importlib.util.module_from_spec(spec)
+        loader.exec_module(module)
+        return module
+
+    def _classifier(self, csc, hang_timeout):
+        import types
+
+        args = types.SimpleNamespace(
+            hang_timeout=hang_timeout,
+            registration_dir=None,
+            registration_since_epoch=None,
+            fanout=64,
+            rpc_timeout=10,
+            path_timeout=10,
+            timeout=600,
+        )
+        return csc.DeadHostClassifier(args)
+
+    def test_probe_clock_excludes_registration_scan_time(self):
+        csc = self._load_tool("csc_clock")
+        wall = [100.0]
+        clock = csc.ProbeClock(now=lambda: wall[0])
+        t0 = clock.now()
+        wall[0] += 2.0  # sweep
+        wall[0] += 587.0  # registration-log scan (job 9241507)
+        clock.exclude(587.0)
+        self.assertAlmostEqual(clock.now() - t0, 2.0)
+        clock.exclude(-5)  # never moves the clock forward
+        self.assertAlmostEqual(clock.now() - t0, 2.0)
+
+    def test_slow_registration_scan_does_not_make_live_daemons_hung(self):
+        # 9241507: attempt 1's log scan took 587 s; 50 daemons that were silent
+        # only on that first sweep were declared hung (602 s > 120 s) and dropped.
+        csc = self._load_tool("csc_scan")
+        wall = [0.0]
+        clock = csc.ProbeClock(now=lambda: wall[0])
+        c = self._classifier(csc, 120)
+        silent = {"node-b": {"proc": "ok", "rpc": "missing", "path": "missing"}}
+        c.observe(["node-b"], silent, clock.now())
+        wall[0] += 15  # probe sweep
+        c.classify(["node-b"], clock.now())
+        wall[0] += 587  # slow scan, excluded
+        clock.exclude(587)
+        # still starting on sweep 2: two silent sweeps, but only 30 s of probing
+        c.observe(["node-b"], silent, clock.now())
+        wall[0] += 15
+        c.classify(["node-b"], clock.now())
+        self.assertEqual(c.dead, {}, "a 587 s log scan is not 587 s of daemon silence")
+        # the daemon answers on the next sweep: it was only slow, never hung
+        c.observe(["node-b"], {"node-b": {"proc": "ok", "rpc": "ok", "path": "missing"}}, clock.now())
+        wall[0] += 15
+        c.classify(["node-b"], clock.now())
+        self.assertEqual(c.dead, {})
+
+    def test_hang_needs_two_silent_sweeps_even_past_the_timeout(self):
+        csc = self._load_tool("csc_two")
+        c = self._classifier(csc, 1)
+        silent = {"node-b": {"proc": "ok", "rpc": "missing"}}
+        c.observe(["node-b"], silent, 0.0)
+        c.classify(["node-b"], 1000.0)
+        self.assertEqual(c.dead, {}, "one silent sweep is never a hang")
+        c.observe(["node-b"], silent, 1000.0)
+        c.classify(["node-b"], 1000.0)
+        self.assertEqual(c.dead["node-b"][0], "hung")
+        self.assertIn("over 2 sweeps", c.dead["node-b"][1])
+
+    def test_genuinely_silent_daemon_is_still_declared_hung_on_probe_time(self):
+        csc = self._load_tool("csc_real")
+        wall = [0.0]
+        clock = csc.ProbeClock(now=lambda: wall[0])
+        c = self._classifier(csc, 120)
+        silent = {"node-b": {"proc": "ok", "rpc": "missing"}}
+        for _ in range(9):
+            c.observe(["node-b"], silent, clock.now())
+            wall[0] += 15
+            c.classify(["node-b"], clock.now())
+            wall[0] += 1  # fast scan
+            clock.exclude(1)
+        self.assertEqual(c.dead["node-b"][0], "hung")
+
+    def test_slow_registration_scan_end_to_end_keeps_slow_daemon(self):
+        # Real tool, real sweeps: node-b is silent on the first two sweeps and the
+        # first registration scan (between them) is slow (a FIFO in the registration dir that a
+        # helper opens late). With --hang-timeout 1 the old wall clock declared
+        # node-b hung; the probe clock does not.
+        import threading
+        import time
+
+        regdir = self.work / "reg"
+        regdir.mkdir()
+        fifo = regdir / "node-b-1-output.log"
+        os.mkfifo(fifo)
+
+        stop = threading.Event()
+
+        def writer():
+            # First reader waits 3 s; later readers are released at once. The
+            # non-blocking open never leaves this thread stuck after the test.
+            time.sleep(3)
+            while not stop.is_set():
+                try:
+                    os.close(os.open(fifo, os.O_WRONLY | os.O_NONBLOCK))
+                except OSError:
+                    pass
+                time.sleep(0.01)
+
+        thread = threading.Thread(target=writer, daemon=True)
+        thread.start()
+        self.addCleanup(thread.join, 5)
+        self.addCleanup(stop.set)
+        self._write_executable(
+            self.fakebin / "clush",
+            f"""#!/bin/bash
+count=0
+[[ -e {self.state!s} ]] && count=$(cat {self.state!s})
+count=$((count + 1)); printf '%s' "$count" > {self.state!s}
+printf 'node-a: COPPER_READY mount=ok rpc=ok path=ok profile=ok proc=ok\\n'
+if (( count <= 2 )); then
+  printf 'node-b: COPPER_NOT_READY mount=ok rpc=missing path=missing profile=ok proc=ok\\n'
+  exit 1
+fi
+printf 'node-b: COPPER_READY mount=ok rpc=ok path=ok profile=ok proc=ok\\n'
+""",
+        )
+        result, _ = self._run_slow("30", "0.2", "--hang-timeout", "1", "--registration-dir", str(regdir))
+        self.assertEqual(result.stdout.count("readiness attempt="), 3, result.stdout)
+        self.assertNotIn("daemon hung", result.stdout)
+        self.assertEqual(result.returncode, 0, result.stdout)
+        scan = [float(x.split("registration_telemetry_s=")[1]) for x in result.stdout.splitlines() if "registration_telemetry_s=" in x]
+        self.assertGreater(scan[0], 2, "the test must actually produce a slow first scan: " + result.stdout)
+
     def test_helper_broken_fails_closed_without_dropping_any_node(self):
         self._write_executable(
             self.fakebin / "clush",

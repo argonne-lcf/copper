@@ -1,4 +1,5 @@
 #include "node_tree.h"
+#include "cxi_address.h"
 #include <unordered_map>
 
 #include <cassert>
@@ -435,8 +436,6 @@ std::vector<std::string> NodeTree::get_my_tree_segment(std::vector<std::string>&
     }
 
     LOG(FATAL) << "unable to find addr in tree segments - Possible address book changed" << std::endl;
-    throw std::runtime_error("engine address " + my_addr +
-                             " is not in the address book; the endpoint NIC does not match the address-book column "
-                             "(pin -net_type to cxi://cxiN)");
+    throw std::runtime_error(CxiAddress::explain_not_in_book(my_addr, addresses));
 }
     
