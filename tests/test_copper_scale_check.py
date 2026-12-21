@@ -454,6 +454,7 @@ exit 1
             fanout=64,
             rpc_timeout=10,
             path_timeout=10,
+            sweep_timeout=None,
             timeout=600,
         )
         return csc.DeadHostClassifier(args)
@@ -519,6 +520,86 @@ exit 1
             wall[0] += 1  # fast scan
             clock.exclude(1)
         self.assertEqual(c.dead["node-b"][0], "hung")
+
+    def test_ready_sweep_clears_silence_history(self):
+        # review 20261221T162220Z-7e4560 #1: b silent at t=0, READY at t=60,
+        # silent at t=130 must not be "hung for 140 s over 2 sweeps".
+        csc = self._load_tool("csc_reset")
+        c = self._classifier(csc, 120)
+        silent = {"node-b": {"proc": "ok", "rpc": "missing"}}
+        ready = {"node-b": {"ready": True, "proc": "ok", "rpc": "ok"}}
+        c.observe(["node-b"], silent, 0.0)
+        c.classify(["node-b"], 10.0)
+        c.observe([], ready, 60.0)  # b READY; another host keeps the loop running
+        c.observe(["node-b"], silent, 130.0)
+        c.classify(["node-b"], 140.0)
+        self.assertEqual(c.dead, {})
+        self.assertEqual(c.rpc_silent_sweeps["node-b"], 1)
+        self.assertEqual(c.rpc_silent_since["node-b"], 130.0)
+
+    def test_ready_sweep_clears_gone_and_no_answer_streaks(self):
+        csc = self._load_tool("csc_reset2")
+        c = self._classifier(csc, 0)
+        gone = {"node-b": {"proc": "missing", "rpc": "missing"}}
+        ready = {"node-b": {"ready": True}, "node-c": {"ready": True}}
+        c.observe(["node-b", "node-c"], gone, 0.0)  # node-c: no result line
+        c.classify(["node-b", "node-c"], 0.0)
+        c.observe([], ready, 1.0)
+        c.observe(["node-b", "node-c"], gone, 2.0)
+        c.classify(["node-b", "node-c"], 2.0)
+        self.assertEqual(c.dead, {}, "streaks must be consecutive sweeps")
+        c.observe(["node-b", "node-c"], gone, 3.0)
+        c.classify(["node-b", "node-c"], 3.0)
+        self.assertEqual(c.dead["node-b"][0], "daemon_gone")
+        self.assertEqual(c.dead["node-c"][0], "no_answer")
+
+    def test_slow_classification_scan_end_to_end_is_not_probe_time(self):
+        # review 20261221T162220Z-7e4560 #2: the startup-journal / fatal-log
+        # scans inside classify() were charged to the next sweep. A 3 s journal
+        # read (FIFO) with --hang-timeout 1 and two short silent sweeps must
+        # not be a hang; node-b then answers.
+        import threading
+        import time
+
+        regdir = self.work / "reg"
+        regdir.mkdir()
+        fifo = regdir / "node-b-1-startup.jsonl"
+        os.mkfifo(fifo)
+        stop = threading.Event()
+
+        def writer():
+            time.sleep(3)
+            while not stop.is_set():
+                try:
+                    os.close(os.open(fifo, os.O_WRONLY | os.O_NONBLOCK))
+                except OSError:
+                    pass
+                time.sleep(0.01)
+
+        thread = threading.Thread(target=writer, daemon=True)
+        thread.start()
+        self.addCleanup(thread.join, 5)
+        self.addCleanup(stop.set)
+        self._write_executable(
+            self.fakebin / "clush",
+            f"""#!/bin/bash
+count=0
+[[ -e {self.state!s} ]] && count=$(cat {self.state!s})
+count=$((count + 1)); printf '%s' "$count" > {self.state!s}
+printf 'node-a: COPPER_READY mount=ok rpc=ok path=ok profile=ok proc=ok\\n'
+if (( count <= 2 )); then
+  printf 'node-b: COPPER_NOT_READY mount=ok rpc=missing path=missing profile=ok proc=ok\\n'
+  exit 1
+fi
+printf 'node-b: COPPER_READY mount=ok rpc=ok path=ok profile=ok proc=ok\\n'
+""",
+        )
+        started = time.monotonic()
+        result, _ = self._run_slow("30", "0.2", "--hang-timeout", "1", "--registration-dir", str(regdir))
+        self.assertGreater(time.monotonic() - started, 3, "the journal scan must actually be slow")
+        self.assertNotIn("daemon hung", result.stdout)
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertEqual(result.stdout.count("readiness attempt="), 3, result.stdout)
 
     def test_slow_registration_scan_end_to_end_keeps_slow_daemon(self):
         # Real tool, real sweeps: node-b is silent on the first two sweeps and the

@@ -369,11 +369,13 @@ class DeadHostClassifier:
                        inside Mercury init without logging anything);
       hung:            process alive but no RPC answer for --hang-timeout of
                        probe time, on at least 2 sweeps. Probe time excludes
-                       the registration-log scan: a slow scan of a busy Lustre
+                       every log scan (registration, startup journal, fatal
+                       records): a slow scan of a busy Lustre
                        once made every briefly silent daemon look hung at once
                        (job 9241507: one 587 s scan, 50 live daemons dropped).
       no_answer:       no result line at all on 2 sweeps (host/ssh hung or
                        unreachable: an unexplained host).
+    Streaks and silence runs are consecutive: a READY sweep clears them.
     Hosts that are only slow keep being polled until the deadline.
     """
 
@@ -388,7 +390,15 @@ class DeadHostClassifier:
         self.dead = {}  # host -> (kind, reason)
 
     def observe(self, missing, results, sweep_started):
-        """sweep_started is on the probe clock (see ProbeClock), not wall time."""
+        """sweep_started is on the probe clock (see ProbeClock), not wall time.
+
+        Every host in `results` that answered READY this sweep has its history
+        cleared: a streak or silence run means consecutive sweeps, and a READY
+        answer in between ends it."""
+        for host, r in results.items():
+            if r.get("ready") and host not in missing:
+                for history in (self.gone_streak, self.silent_streak, self.rpc_silent_since, self.rpc_silent_sweeps):
+                    history.pop(host, None)
         for host in missing:
             r = results.get(host)
             self.silent_streak[host] = self.silent_streak.get(host, 0) + 1 if r is None else 0
@@ -546,7 +556,10 @@ def main(argv=None):
         if not missing:
             break
         classifier.observe(missing, results, sweep_started)
+        t_classify = time.monotonic()
         classifier.classify(missing, probe_clock.now())
+        # startup-journal and fatal-log scans are log reads, not daemon silence
+        probe_clock.exclude(time.monotonic() - t_classify)
         classifier.annotate(results)
         if classifier.only_dead_or_blocked(missing, results):
             break
