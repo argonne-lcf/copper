@@ -168,6 +168,7 @@ static Stats stats(std::vector<double> v) {
 }
 
 static int iters_for(std::size_t n) {
+    if(const char* it = std::getenv("BENCH_ITERS")) return std::max(1, std::atoi(it));  // fixed count, e.g. multi-GB sizes
     if(n <= (64u << 10)) return 1000;
     if(n <= (1u << 20)) return 200;
     if(n <= (16u << 20)) return 50;

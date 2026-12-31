@@ -1,0 +1,161 @@
+#!/bin/bash
+#PBS -A datascience
+#PBS -l filesystems=home:flare
+#PBS -j oe
+#PBS -N copper-resnet
+# Full-application test of Copper RDMA forwarded reads: ResNet-50 DDP training (XCCL, 12 ranks/node,
+# 1 per tile) on Imagenette, with the Python environment (Lustre copy of frameworks/2026.1.0) and,
+# by default, the dataset read through the Copper view.
+# Arms (ORDER, default lustre:inline:rdma:rdma:inline:lustre):
+#   lustre : no Copper; env + data straight from Lustre (baseline)
+#   inline : Copper with -Q 0 (every forwarded read inline in the RPC response)
+#   rdma   : Copper default (reads >= 4096 B pushed by the parent with RDMA)
+# Per arm: [launch Copper] -> train STEPS steps -> RESULT per rank -> [stop Copper, rdma counters].
+# Checks: every rank reports, torch loaded from the intended tree (no /opt/aurora frameworks libs mapped),
+# every rank's input-batch hash identical to the first arm's at the same scale (the images Copper served are
+# the images on Lustre), and in Copper arms every node's md5 of the whole dataset tree through the view
+# matches Lustre. (Loss curves are logged but not compared: XPU kernels make them drift even between Lustre runs.)
+# COPPER_LOG (default "-l 3 -L 4 -O 3"): -L 5 logs every lookup at debug, ~1 GB/min on the root, which
+# dominated import time in job 9295605.
+# Submit: qsub -q debug -l select=2 -l walltime=01:00:00 \
+#   -v COPPER_ROOT=<checkout>,OUT=<results>,ENVDIR=<copied env>,DATA=<imagenette dir>[,SCALES=1:2,DATA_VIA=copper|lustre] resnet_app.pbs
+set -u -o pipefail
+: "${COPPER_ROOT:?}" "${OUT:?}" "${ENVDIR:?}" "${DATA:?}"
+JOBID=${PBS_JOBID%%.*}
+ALLOC=$(sort -u "$PBS_NODEFILE" | wc -l)
+VIEW=/tmp/$USER/copper-resnet
+HERE=$COPPER_ROOT/tests/auxiliary/app-resnet-aurora
+PPN=${PPN:-12}
+DATA_VIA=${DATA_VIA:-copper}
+COPPER_LOG=${COPPER_LOG:--l 3 -L 4 -O 3}
+export STEPS=${STEPS:-60} WARM=${WARM:-10} BATCH=${BATCH:-64} WORKERS=${WORKERS:-4}
+mkdir -p "$OUT"
+exec > >(tee "$OUT/job-$JOBID.log") 2>&1
+ts() { date -u +%H:%M:%S; }
+check() { local ok=FAIL; [[ $2 == 0 ]] && ok=PASS; printf '%s\t%s\trc=%s\t%s\n' "$ok" "$1" "$2" "${3:-}" | tee -a "$CHECKS"; }
+
+set +u
+module use /soft/modulefiles
+module load frameworks/2026.1.0 >/dev/null 2>&1   # oneapi/UMD/pti deps + XPU env; python itself comes from ENVDIR
+conda deactivate >/dev/null 2>&1
+set -u
+MPIEXEC=$(command -v mpiexec)          # resolve PALS mpiexec before ENVDIR/bin goes on PATH (conda ships its own)
+source "$COPPER_ROOT/../copper-rebuild-20261208/env.sh"
+MPIEXEC=/opt/cray/pals/1.8/bin/mpiexec; [[ -x $MPIEXEC ]] || MPIEXEC=$(command -v mpiexec)
+export PYTHONNOUSERSITE=1 PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
+export CCL_PROCESS_LAUNCHER=pmix CCL_ATL_TRANSPORT=mpi CCL_KVS_MODE=mpi FI_MR_CACHE_MONITOR=userfaultfd
+export ONEAPI_DEVICE_SELECTOR=level_zero:gpu ZE_FLAT_DEVICE_HIERARCHY=FLAT
+B=$COPPER_ROOT/build
+COMMIT="$(cd "$COPPER_ROOT" && git log --oneline -1) $(md5sum "$B/cu_fuse")"
+echo "$(ts) alloc=${ALLOC}n scales=${SCALES:=$ALLOC} order=${ORDER:=lustre:inline:rdma:rdma:inline:lustre} ppn=$PPN steps=$STEPS batch=$BATCH workers=$WORKERS data_via=$DATA_VIA"
+echo "env=$ENVDIR data=$DATA"
+echo "$COMMIT"
+read -r DATA_REF _ DATA_FILES < <("$HERE/tree_md5.sh" "$DATA")
+echo "$(ts) dataset reference: files=$DATA_FILES tree_md5=$DATA_REF"
+# 12 ranks/node, one core each, leaving core 4 region free for cu_fuse: workers inherit the rank's list.
+CPUS="list:1-7:9-15:17-23:25-31:33-39:41-47:53-59:61-67:69-75:77-83:85-91:93-99"
+
+run_arm() {  # $1 = arm label, $2 = copper|none, $3.. = extra launcher flags
+  local arm=$1 mode=$2; shift 2
+  local A=$RUN/$arm LOG=$RUN/$arm/copper JD=
+  mkdir -p "$A"
+  local PFX=""
+  echo "$(ts) ===== arm $arm ($mode) $*"
+  if [[ $mode == copper ]]; then
+    export COPPER_RUN_ID=$JOBID-$arm
+    local t0=$SECONDS
+    PBS_NODEFILE=$RUN/nodefile "$B/launch_copper_aurora.sh" $COPPER_LOG -t file -d "$LOG" -P -s 5 -R 900 -B 2 \
+       -X 300000 -Y 300000 -T auto -a facility -p "$VIEW$ENVDIR/lib/python3.12/site-packages/torch/__init__.py" \
+       -v "$VIEW" -D 1 -G 120 -C 120 "$@" > "$A/launch.out" 2>&1
+    local rc=$?
+    check "$arm:launch" $rc "launch_s=$((SECONDS - t0)) $(tail -1 "$A/launch.out" | cut -c1-120)"
+    JD=$LOG/$JOBID
+    (( rc == 0 )) || { stop_arm "$arm" "$A" "$JD"; return; }
+    PFX=$VIEW
+  fi
+  local D=$DATA; [[ $DATA_VIA == copper && $mode == copper ]] && D=$PFX$DATA
+  local t1=$SECONDS
+  timeout 1500 $MPIEXEC -n $((NN * PPN)) -ppn $PPN --hostfile "$RUN/hosts.txt" --cpu-bind="$CPUS" --genvall \
+    --env MASTER_ADDR="$(head -1 "$RUN/hosts.txt").hsn.cm.aurora.alcf.anl.gov" --env MASTER_PORT=29511 \
+    --env WORLD_SIZE=$((NN * PPN)) --env PATH="$PFX$ENVDIR/bin:$PATH" \
+    "$HERE/rank_env.sh" "$PFX$ENVDIR/bin/python3" "$HERE/train_resnet.py" "$arm" "$D" \
+    > "$A/train.out" 2> "$A/train.err"
+  local trc=$? n bad
+  n=$(grep -c ^RESULT "$A/train.out")
+  bad=$(grep ^RESULT "$A/train.out" | awk -F'\t' -v p="$PFX$ENVDIR" '$10>0 || index($11,p)!=1' | wc -l)
+  check "$arm:train" $(( trc == 0 && n == NN * PPN && bad == 0 ? 0 : 1 )) \
+    "rc=$trc results=$n/$((NN * PPN)) wrong_tree=$bad wall_s=$((SECONDS - t1)) $(summ "$A/train.out")"
+  grep ^LOSS "$A/train.out" | cut -f2 > "$A/loss.json"
+  grep ^RESULT "$A/train.out" | awk -F'\t' '{print $3, $12, $13}' | sort -n > "$A/data-hash.txt"
+  if [[ $mode == copper ]]; then  # whole dataset through the view on every node, vs Lustre
+    timeout 900 $MPIEXEC -n $NN -ppn 1 --hostfile "$RUN/hosts.txt" --cpu-bind=list:2 \
+      "$HERE/tree_md5.sh" "$PFX$DATA" > "$A/data-md5.txt" 2> "$A/data-md5.err"
+    local good=$(grep -c "^$DATA_REF " "$A/data-md5.txt")
+    check "$arm:data_md5_all_nodes" $(( good == NN ? 0 : 1 )) "match=$good/$NN files=$DATA_FILES ref=$DATA_REF"
+  fi
+  [[ $mode == copper ]] && stop_arm "$arm" "$A" "$JD"
+}
+
+summ() {  # p50/max of import, first-step, total; median step; imgs/s
+  python3 - "$1" <<'PY'
+import sys, statistics as st, json
+r = [l.rstrip("\n").split("\t") for l in open(sys.argv[1]) if l.startswith("RESULT")]
+if not r: print("no_results"); sys.exit()
+c = lambda i: sorted(float(x[i]) for x in r)
+p = lambda v: "%.1f/%.1f" % (st.median(v), v[-1])
+L = [json.loads(l.split("\t", 1)[1]) for l in open(sys.argv[1]) if l.startswith("LOSS")]
+print("import_p50/max=%s init=%s first_step=%s total=%s step_med=%.4f imgs_s=%s" % (
+    p(c(4)), p(c(5)), p(c(6)), p(c(8)), st.median(c(7)), "%.0f" % L[0]["imgs_per_s"] if L else "?"))
+PY
+}
+
+stop_arm() {
+  local arm=$1 A=$2 JD=$3
+  timeout 600 "$B/stop_copper_aurora.sh" --manifest "$JD/daemon-identity.json" --job-id "$PBS_JOBID" \
+    > "$A/stop-receipts.json" 2> "$A/stop.err"
+  check "$arm:stop" $? ""
+  clush -f 256 --hostfile "$RUN/hosts.txt" -t 60 "pkill -u $USER -x cu_fuse; fusermount3 -u -z $VIEW" >/dev/null 2>&1
+  grep -h "rdma reads:" "$JD"/logs/*output.log 2>/dev/null | sed 's/.*rdma reads: //' > "$A/rdma-counters.txt"
+  local nd=$(grep -c . "$A/rdma-counters.txt")
+  check "$arm:daemons_eq_nodes" $(( nd == NN ? 0 : 1 )) "daemons=$nd nodes=$NN"
+  python3 - "$A/rdma-counters.txt" <<'PY' | tee -a "$CHECKS"
+import sys, re
+tot, lines = {}, [l for l in open(sys.argv[1]).read().split("\n") if l]
+for l in lines:
+    for k, v in re.findall(r"(\w+)=(\d+)", l):
+        tot[k] = tot.get(k, 0) + int(v) if k != "threshold_bytes" else int(v)
+print("COUNTERS\tdaemons=%d\t%s" % (len(lines), " ".join(f"{k}={v}" for k, v in tot.items())))
+PY
+}
+
+IFS=":," read -ra ARMS <<< "$ORDER"
+IFS=":," read -ra NS <<< "$SCALES"
+for NN in "${NS[@]}"; do
+  RUN=$OUT/${NN}n-job-$JOBID
+  mkdir -p "$RUN"
+  sort -u "$PBS_NODEFILE" | head -n "$NN" > "$RUN/nodefile"
+  sed 's/\..*//' "$RUN/nodefile" > "$RUN/hosts.txt"
+  echo "$COMMIT" > "$RUN/commit.txt"
+  CHECKS=$RUN/checks.tsv; : > "$CHECKS"
+  pass=0
+  for arm in "${ARMS[@]}"; do
+    pass=$((pass + 1))
+    case $arm in
+      lustre) run_arm "lustre-$pass" none ;;
+      inline) run_arm "inline-$pass" copper -Q 0 ;;
+      rdma)   run_arm "rdma-$pass" copper ;;
+    esac
+  done
+  # Same seed, same world size: each rank's first-batch input hash must equal the first arm's.
+  python3 - "$RUN" <<'PY' | tee -a "$CHECKS"
+import sys, glob, os
+fs = sorted(glob.glob(os.path.join(sys.argv[1], "*", "data-hash.txt")), key=os.path.getmtime)
+H = {f.split("/")[-2]: open(f).read().split("\n") for f in fs if os.path.getsize(f)}
+if len(H) < 2: print("FAIL\tdata_match\trc=1\tarms_with_hashes=%d" % len(H)); sys.exit()
+ref_k = next(iter(H))
+bad = [k for k, v in H.items() if v != H[ref_k]]
+print("%s\tdata_match\trc=%d\tref=%s arms=%d mismatched=%s ranks=%d" % (
+    "PASS" if not bad else "FAIL", 1 if bad else 0, ref_k, len(H), ",".join(bad) or "none", len([l for l in H[ref_k] if l])))
+PY
+  echo "$(ts) DONE ${NN}n: $(grep -c ^PASS "$CHECKS") PASS, $(grep -c ^FAIL "$CHECKS") FAIL"
+done
