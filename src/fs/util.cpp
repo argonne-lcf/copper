@@ -85,6 +85,9 @@ void add_general_options(std::unordered_map<std::string, OptionSpec>& o) {
 void add_cache_and_profiling_options(std::unordered_map<std::string, OptionSpec>& o) {
     o["-max_cacheable_byte_size"] = {
     true, [](const std::string& v) { Constants::max_cacheable_byte_size = std::stoul(v); }};
+    o["-rdma_threshold_bytes"] = {true, [](const std::string& v) { Constants::rdma_threshold_bytes = std::stoul(v); }};
+    o["-rdma_transfer_timeout_ms"] = {
+    true, [](const std::string& v) { Constants::rdma_transfer_timeout_ms = positive(v, "RDMA transfer"); }};
     o["-md_enoent_ttl_ms"] = {true, [](const std::string& v) { Constants::md_enoent_ttl_ms = std::stoi(v); }};
     o["-profile_metrics"] = {false, [](const std::string&) { Constants::profile_metrics = true; }};
     o["-profile_top_n"] = {true, [](const std::string& v) {

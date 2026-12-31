@@ -1,4 +1,5 @@
 #include "cu_fuse.h"
+#include "../copper/rdma_read.h"
 #include "../metric/profiling.h"
 #include "../startup/daemon_identity.h"
 #include "../startup/fatal_signal.h"
@@ -696,6 +697,7 @@ static bool start_thallium_engine() {
         server_engine->enable_remote_shutdown();
         ServerLocalCacheProvider::rpc_lstat = server_engine->define("rpc_lstat");
         ServerLocalCacheProvider::rpc_readfile = server_engine->define("rpc_readfile");
+        ServerLocalCacheProvider::rpc_readfile_push = server_engine->define("rpc_readfile_push");
         ServerLocalCacheProvider::rpc_readdir = server_engine->define("rpc_readdir");
         ServerLocalCacheProvider::rpc_is_ready = server_engine->define("rpc_is_ready");
         startup_phase("rpc_definition", CopperStartup::PhaseState::complete);
@@ -813,6 +815,10 @@ static void cu_fuse_destroy(void* private_data) {
     Util::log_profiling_metrics(Constants::output_filename_path, "pre-destroy");
 
     auto engine = static_cast<tl::engine*>(private_data);
+    LOG(INFO) << "rdma reads: threshold_bytes=" << Constants::rdma_threshold_bytes
+              << " pushed_reads=" << RdmaRead::stats.pushed_reads << " pushed_bytes=" << RdmaRead::stats.pushed_bytes
+              << " inline_replies=" << RdmaRead::stats.inline_replies << " served_pushes=" << RdmaRead::stats.served_pushes
+              << " served_inline=" << RdmaRead::stats.served_inline << std::endl;
     // Review r4 finding 2: stop new parent uses, wait for running handlers
     // (bounded by their own readiness deadline + slack), then free. On timeout
     // the endpoint is leaked rather than freed under a running handler.

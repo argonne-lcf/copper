@@ -79,6 +79,9 @@ class ServerLocalCacheProvider : public tl::provider<ServerLocalCacheProvider> {
 
     static inline tl::remote_procedure rpc_lstat;
     static inline tl::remote_procedure rpc_readfile;
+    // Forwarded reads at or above -rdma_threshold_bytes: the parent pushes the
+    // bytes into the child's exposed buffer (copper/rdma_read.h).
+    static inline tl::remote_procedure rpc_readfile_push;
     static inline tl::remote_procedure rpc_readdir;
     static inline tl::remote_procedure rpc_is_ready;
     static inline std::atomic<tl::engine*> my_engine{nullptr};
@@ -138,6 +141,7 @@ class ServerLocalCacheProvider : public tl::provider<ServerLocalCacheProvider> {
     : tl::provider<ServerLocalCacheProvider>{serverEngine, provider_id} {
         define("rpc_lstat", &ServerLocalCacheProvider::rpcLstat);
         define("rpc_readfile", &ServerLocalCacheProvider::rpcRead);
+        define("rpc_readfile_push", &ServerLocalCacheProvider::rpcReadPush);
         define("rpc_readdir", &ServerLocalCacheProvider::rpcReaddir);
         define("rpc_is_ready", &ServerLocalCacheProvider::rpcIsReady);
         define("rpc_membership_update", &ServerLocalCacheProvider::rpcMembershipUpdate);
@@ -152,6 +156,9 @@ class ServerLocalCacheProvider : public tl::provider<ServerLocalCacheProvider> {
     using read_return_type = std::pair<ssize_t, std::vector<std::byte>>;
     using read_final_return_type = ssize_t;
     void rpcRead(const tl::request& req, bool dest, const std::string& path_string) const;
+    // Replies read_return_type; an empty payload with size >= 0 means the
+    // bytes were written into `receiver` (see RdmaRead::deliver).
+    void rpcReadPush(const tl::request& req, const std::string& path_string, tl::bulk& receiver, std::uint64_t capacity) const;
 
     using readdir_return_type = std::pair<int, std::vector<std::string>>;
     using readdir_final_return_type = int;

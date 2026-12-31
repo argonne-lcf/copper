@@ -38,6 +38,8 @@ int main() {
     "777", "-profile_top_n", "9", "-prefiltered_address_book", "1", "-nf", "/nodes", "-s", "/mnt/copper"});
     CHECK((rest == std::vector<std::string>{"cu_fuse", "-f", "-s", "/mnt/copper"}));
     CHECK(Constants::target_path == "/lus");
+    CHECK(Constants::max_cacheable_byte_size == ULONG_MAX);  // default: no cache limit
+    CHECK(Constants::rdma_threshold_bytes == 4096 && Constants::rdma_transfer_timeout_ms == 60000);
     CHECK(Constants::view_path && *Constants::view_path == "/tmp/view");
     CHECK(Constants::trees == 3 && Constants::es == 4);
     CHECK(Constants::fill_dir_plus.has_value());
@@ -53,6 +55,10 @@ int main() {
     run({"cu_fuse", "-vpath", "/v", "-log_level", "1", "-startup_log_level", "4"});
     CHECK(Constants::operation_log_level == 1 && Constants::startup_log_level == 4);
 
+    run({"cu_fuse", "-vpath", "/v", "-rdma_threshold_bytes", "0", "-rdma_transfer_timeout_ms", "500", "-max_cacheable_byte_size", "99"});
+    CHECK(Constants::rdma_threshold_bytes == 0 && Constants::rdma_transfer_timeout_ms == 500);
+    CHECK(Constants::max_cacheable_byte_size == 99);
+    CHECK(!error_of({"cu_fuse", "-vpath", "/v", "-rdma_transfer_timeout_ms", "0"}).empty());
     CHECK(error_of({"cu_fuse", "-vpath"}) == "no argument after -vpath");
     CHECK(error_of({"cu_fuse", "-vpath", "/v", "-tree_rebuild", "2"}) == "-tree_rebuild must be 0 or 1");
     CHECK(error_of({"cu_fuse", "-vpath", "/v", "-log_level", "9"}) == "-log_level must be in range 0-5");

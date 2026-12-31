@@ -51,7 +51,10 @@ startup_log_level=""
 operation_log_level=""
 engine_startup_timeout_ms=120000
 parent_ready_timeout_ms=120000
-max_cacheable_byte_size=$((10 * 1024 * 1024))
+# Empty = cu_fuse default (no limit: every file goes through the tree).
+max_cacheable_byte_size=""
+# Empty = cu_fuse default (4096, the measured RPC/RDMA crossover); 0 = off.
+rdma_threshold_bytes=""
 md_enoent_ttl_ms=2000
 profile_metrics=0
 profile_top_n=0
@@ -69,7 +72,7 @@ usage() {
   echo "Usage: $0 [-T trees|auto] [-s minimum_delay] [-R readiness_timeout] [-B readiness_backoff] [-p exact_probe_path] [-H recovery_hook -K attempts] [-L startup_log_level] [-O operation_log_level] [-X engine_timeout_ms] [-Y parent_timeout_ms] [-U 0|1 healthy-node prefilter, default 1] [-C health_check_interval_s, default 120, 0=off] [-W min_healthy_nodes] [-l 0-5] [-d log_dir] [-v mount]"
 }
 
-while getopts "hl:t:d:T:M:E:PN:AI:s:b:F:a:n:v:R:B:p:H:K:L:O:X:Y:U:C:W:" opt; do
+while getopts "hl:t:d:T:M:E:PN:AI:s:b:F:a:n:v:R:B:p:H:K:L:O:X:Y:U:C:W:Q:" opt; do
   case ${opt} in
     l ) log_level=$OPTARG ;;
     t ) log_type=$OPTARG ;;
@@ -77,6 +80,7 @@ while getopts "hl:t:d:T:M:E:PN:AI:s:b:F:a:n:v:R:B:p:H:K:L:O:X:Y:U:C:W:" opt; do
     T ) trees=$OPTARG ;;
     M ) max_cacheable_byte_size=$OPTARG ;;
     E ) md_enoent_ttl_ms=$OPTARG ;;
+    Q ) rdma_threshold_bytes=$OPTARG ;;
     P ) profile_metrics=1 ;;
     N ) profile_metrics=1; profile_top_n=$OPTARG ;;
     A ) profile_metrics=1; profile_paths_full=1 ;;
@@ -215,7 +219,8 @@ EOF
 echo "log_level                  : ${log_level}"
 echo "log_type                   : ${log_type}"
 echo "trees                      : ${trees}"
-echo "max_cacheable_byte_size    : ${max_cacheable_byte_size}"
+echo "max_cacheable_byte_size    : ${max_cacheable_byte_size:-cu_fuse default (no limit)}"
+echo "rdma_threshold_bytes       : ${rdma_threshold_bytes:-cu_fuse default (4096)}"
 echo "md_enoent_ttl_ms           : ${md_enoent_ttl_ms}"
 echo "profile_metrics            : ${profile_metrics}"
 echo "profile_top_n              : ${profile_top_n}"
@@ -352,11 +357,19 @@ if [ "${profile_snapshot_interval_s}" -gt 0 ]; then
   profile_options+=("-profile_snapshot_interval_s" "${profile_snapshot_interval_s}")
 fi
 
+cache_options=()
+if [ -n "${max_cacheable_byte_size}" ]; then
+  cache_options+=("-max_cacheable_byte_size" "${max_cacheable_byte_size}")
+fi
+if [ -n "${rdma_threshold_bytes}" ]; then
+  cache_options+=("-rdma_threshold_bytes" "${rdma_threshold_bytes}")
+fi
+
 options=(
   -f -tpath / -vpath "${CU_FUSE_MNT_VIEWDIR}"
   -log_level "${log_level}" -log_type "${log_type}" -log_output_dir "${log_dir}"
   -net_type "${net_type}" -trees "${trees}" -nf "${node_file_copy}"
-  -max_cacheable_byte_size "${max_cacheable_byte_size}"
+  "${cache_options[@]}"
   -md_enoent_ttl_ms "${md_enoent_ttl_ms}"
   "${profile_options[@]}"
   -facility_address_book "${prepared_address_book}" -prefiltered_address_book 1

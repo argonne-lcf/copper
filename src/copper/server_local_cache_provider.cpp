@@ -1,6 +1,7 @@
 #include "server_local_cache_provider.h"
 #include "../fs/error_status.h"
 #include "../fs/blocking_offload.h"
+#include "rdma_read.h"
 #include "root_storage.h"
 #include "../cache/bounded_wait.h"
 
@@ -9,6 +10,7 @@
 #include <functional>
 #include <optional>
 #include <thread>
+#include <type_traits>
 #include <abt.h>
 
 #include "../metric/profiling.h"
@@ -77,7 +79,8 @@ long long parent_ready_deadline_ms() {
 
 void storage_wait_step(const tl::engine& engine, int attempt);
 long long tree_now_ms();
-void abandon_forward(const tl::engine& engine, std::shared_ptr<tl::async_response> response);
+void abandon_forward(const tl::engine& engine, std::shared_ptr<tl::async_response> response,
+                     std::shared_ptr<void> keep_alive = nullptr);
 
 // Health checks call this from a plain OS thread, RPC handlers from ULTs:
 // Argobots yield/sleep only work on a ULT, so an external thread sleeps.
@@ -283,12 +286,15 @@ std::atomic<long> abandoned_forwards{0};
 
 // The response object of an abandoned forward is handed to an anonymous ULT
 // that waits for its (bounded) timeout and then releases the Mercury handle;
-// the handler that gave up does not wait.
-void abandon_forward(const tl::engine& engine, std::shared_ptr<tl::async_response> response) {
+// the handler that gave up does not wait. `keep_alive` (the RDMA receive
+// buffer of a push forward) stays registered until then, so a late push from
+// the parent never writes into freed memory.
+void abandon_forward(const tl::engine& engine, std::shared_ptr<tl::async_response> response,
+                     std::shared_ptr<void> keep_alive) {
     abandoned_forwards.fetch_add(1, std::memory_order_relaxed);
     try {
         engine.get_handler_pool().make_thread(
-        [response]() {
+        [response, keep_alive]() {
             try {
                 (void)response->wait();
             } catch(...) {
@@ -300,6 +306,7 @@ void abandon_forward(const tl::engine& engine, std::shared_ptr<tl::async_respons
         // than block this handler in ~async_response.
         LOG(ERROR) << "could not start forward reaper: " << ex.what() << "; leaking response" << std::endl;
         new std::shared_ptr<tl::async_response>(std::move(response));
+        new std::shared_ptr<void>(std::move(keep_alive));
     }
 }
 
@@ -312,6 +319,9 @@ struct ForwardTarget {
     const char* rpc_name;
     const char* tag;
     const std::string& path_string;
+    // Non-zero: send rpc_readfile_push with a receive buffer of this many
+    // bytes instead of `rpc` (reads only; see RdmaRead::choose).
+    std::uint64_t rdma_capacity = 0;
 };
 
 // Only the startup parent goes through the startup readiness gate. Returns
@@ -340,6 +350,7 @@ std::string& reason) {
 bool await_forward_or_parent_death(const tl::engine& engine,
 const tl::endpoint& ep,
 std::shared_ptr<tl::async_response>& response,
+const std::shared_ptr<RdmaRead::Receiver>& receiver,
 std::string& reason) {
     if(!Constants::tree_rebuild)
         return true;
@@ -349,7 +360,7 @@ std::string& reason) {
             std::string probe_error;
             if(!probe_alive_twice(ep, &probe_error)) {
                 reason = "parent stopped answering liveness probes while a forward was outstanding (" + probe_error + ")";
-                abandon_forward(engine, std::move(response));
+                abandon_forward(engine, std::move(response), receiver);
                 return false;
             }
             next_probe = tree_now_ms() + Constants::forward_stall_probe_ms;
@@ -371,6 +382,29 @@ ForwardResult classify_forward_failure(const tl::endpoint& ep, const ForwardResu
     return failure;
 }
 
+// Starts one forward: the inline RPC, or the RDMA push variant with a fresh
+// receive buffer per attempt (a failed-over retry never reuses a buffer an
+// abandoned parent may still write to).
+std::shared_ptr<tl::async_response> send_forward(const ForwardTarget& t,
+const tl::provider_handle& ph,
+std::shared_ptr<RdmaRead::Receiver>& receiver) {
+    const auto timeout = std::chrono::milliseconds(Constants::forward_rpc_timeout_ms);
+    if(t.rdma_capacity == 0)
+        return std::make_shared<tl::async_response>(t.rpc.on(ph).timed_async(timeout, false, t.path_string));
+    receiver = std::make_shared<RdmaRead::Receiver>(t.engine, t.rdma_capacity);
+    return std::make_shared<tl::async_response>(ServerLocalCacheProvider::rpc_readfile_push.on(ph).timed_async(
+    timeout, t.path_string, receiver->handle(), receiver->capacity()));
+}
+
+template <typename Reply> Reply unpack_forward(const tl::packed_data<>& data, RdmaRead::Receiver* receiver) {
+    Reply reply = data;
+    if constexpr(std::is_same_v<Reply, RdmaRead::Reply>) {
+        if(receiver)
+            return RdmaRead::collect(std::move(reply), *receiver);
+    }
+    return reply;
+}
+
 template <typename Reply>
 ForwardResult
 forward_once(const ForwardTarget& t, const std::string& parent_addr, const long long ready_deadline_ms, Reply& out, std::string& reason) {
@@ -382,12 +416,12 @@ forward_once(const ForwardTarget& t, const std::string& parent_addr, const long 
         if(gate != ForwardResult::ok)
             return gate;
         const tl::provider_handle ph(ep, ServerLocalCacheProvider::provider_id);
-        auto response = std::make_shared<tl::async_response>(
-        t.rpc.on(ph).timed_async(std::chrono::milliseconds(Constants::forward_rpc_timeout_ms), false, t.path_string));
-        if(!await_forward_or_parent_death(t.engine, ep, response, reason))
+        std::shared_ptr<RdmaRead::Receiver> receiver;
+        auto response = send_forward(t, ph, receiver);
+        if(!await_forward_or_parent_death(t.engine, ep, response, receiver, reason))
             return ForwardResult::parent_dead;
         try {
-            out = response->wait();
+            out = unpack_forward<Reply>(response->wait(), receiver.get());
             return ForwardResult::ok;
         } catch(const tl::timeout&) {
             reason = "forward timed out after " + std::to_string(Constants::forward_rpc_timeout_ms) + " ms";
@@ -648,6 +682,10 @@ struct LstatOps {
     static PathStatusCache& coalesce_table() {
         return CacheTables::md_path_status_cache_table;
     }
+    // Bytes of RDMA receive buffer for forwarding `path` (0 = inline RPC).
+    static std::uint64_t forward_rdma_capacity(const std::string&) {
+        return 0;
+    }
     static Reply failure(const int status) {
         return Reply(status, std::vector<std::byte>{});
     }
@@ -711,6 +749,16 @@ struct ReadOps {
     static PathStatusCache& coalesce_table() {
         return CacheTables::data_path_status_cache_table;
     }
+    // Bytes of RDMA receive buffer for forwarding `path` (0 = inline RPC).
+    // Sized from this node's cached lstat: a regular file at or above the
+    // RDMA threshold is pushed by the parent into a buffer of that size.
+    static std::uint64_t forward_rdma_capacity(const std::string& path) {
+        const auto md = CacheTables::md_cache_table.get(path);
+        if(!md || !S_ISREG(md->get_st()->st_mode))
+            return 0;
+        const auto size = static_cast<std::uint64_t>(md->get_st()->st_size);
+        return RdmaRead::choose(size, Constants::rdma_threshold_bytes) == RdmaRead::Transport::rdma_push ? size : 0;
+    }
     static Reply failure(const int status) {
         return Reply(status, std::vector<std::byte>{});
     }
@@ -769,6 +817,10 @@ struct ReaddirOps {
     }
     static PathStatusCache& coalesce_table() {
         return CacheTables::tree_path_status_cache_table;
+    }
+    // Bytes of RDMA receive buffer for forwarding `path` (0 = inline RPC).
+    static std::uint64_t forward_rdma_capacity(const std::string&) {
+        return 0;
     }
     static Reply failure(const int status) {
         return Reply(status, std::vector<std::string>{});
@@ -859,7 +911,7 @@ fetch_from_tree(const tl::engine& engine, const std::string& path, std::optional
         LOG(DEBUG, Ops::tag) << "not first to request path_string, waiting on cache entry..." << std::endl;
         return {reply_from_coalesced<Ops>(coalesced->wait(), path), Source::coalesced};
     }
-    const ForwardTarget target{engine, Ops::rpc(), Ops::name, Ops::tag, path};
+    const ForwardTarget target{engine, Ops::rpc(), Ops::name, Ops::tag, path, Ops::forward_rdma_capacity(path)};
     std::optional<Reply> forwarded = forward_with_failover<Reply>(target, std::move(snap), &Ops::failure);
     if(!forwarded)
         return {Ops::read_storage(engine, path), Source::storage};
@@ -880,8 +932,10 @@ void admit_to_cache(const std::string& path, const typename Ops::Reply& reply, c
     }
 }
 
+// Local cache, else tree/storage; admits the result and wakes coalesced
+// followers. Shared by every path RPC and by rpc_readfile_push.
 template <typename Ops>
-void serve_path_rpc(const tl::request& req, const tl::engine& engine, const bool dest, const std::string& path_string) {
+typename Ops::Reply resolve_path(const tl::request& req, const tl::engine& engine, const bool dest, const std::string& path_string) {
     LOG(DEBUG, Ops::tag) << "my address:" << static_cast<std::string>(engine.self()) << std::endl;
     LOG(DEBUG, Ops::tag) << "req_coming_from_addr: " << static_cast<std::string>(req.get_endpoint())
                          << ", path_string: " << path_string << std::endl;
@@ -895,13 +949,18 @@ void serve_path_rpc(const tl::request& req, const tl::engine& engine, const bool
     // Followers wake on complete() and read the cache: admit first.
     if(coalesced)
         coalesced->complete(got.reply.first);
+    return std::move(got.reply);
+}
 
+template <typename Ops>
+void serve_path_rpc(const tl::request& req, const tl::engine& engine, const bool dest, const std::string& path_string) {
+    const typename Ops::Reply reply = resolve_path<Ops>(req, engine, dest, path_string);
     if(!dest) {
-        LOG(DEBUG, Ops::tag) << "payload size: " << got.reply.second.size() << std::endl;
-        TIME_RPC(req.respond(got.reply));
+        LOG(DEBUG, Ops::tag) << "payload size: " << reply.second.size() << std::endl;
+        TIME_RPC(req.respond(reply));
     } else {
         LOG(DEBUG, Ops::tag) << "returning final response to client" << std::endl;
-        TIME_RPC(req.respond(got.reply.first));
+        TIME_RPC(req.respond(reply.first));
     }
 }
 } // namespace
@@ -912,6 +971,21 @@ void ServerLocalCacheProvider::rpcLstat(const tl::request& req, const bool dest,
 
 void ServerLocalCacheProvider::rpcRead(const tl::request& req, const bool dest, const std::string& path_string) const {
     serve_path_rpc<ReadOps>(req, get_engine(), dest, path_string);
+}
+
+void ServerLocalCacheProvider::rpcReadPush(const tl::request& req,
+const std::string& path_string,
+tl::bulk& receiver,
+const std::uint64_t capacity) const {
+    const tl::engine& engine = get_engine();
+    read_return_type fetched = resolve_path<ReadOps>(req, engine, false, path_string);
+    std::string inline_reason;
+    read_return_type reply = RdmaRead::deliver(engine, req.get_endpoint(), receiver, capacity, std::move(fetched),
+                                               Constants::rdma_transfer_timeout_ms, inline_reason);
+    if(!inline_reason.empty())
+        LOG(WARNING, RPC_DATA_TAG) << "rpc_readfile_push for path " << path_string << ": " << inline_reason
+                                   << "; replying inline" << std::endl;
+    TIME_RPC(req.respond(reply));
 }
 
 void ServerLocalCacheProvider::rpcReaddir(const tl::request& req, const bool dest, const std::string& path_string) const {

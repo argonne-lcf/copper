@@ -1,6 +1,7 @@
 #ifndef CONSTANTS_H
 #define CONSTANTS_H
 
+#include <climits>
 #include <optional>
 #define FUSE_USE_VERSION 31
 #include <fuse.h>
@@ -19,7 +20,15 @@ class Constants {
     static inline std::optional<std::string> log_output_dir{std::nullopt};
     static inline std::string my_hostname;
     static inline int es{1};
-    static inline unsigned long int max_cacheable_byte_size{1048576};
+    // Files at or above this size bypass the cache and are read from the
+    // underlying filesystem by every node. Default: no limit.
+    static inline unsigned long int max_cacheable_byte_size{ULONG_MAX};
+    // Forwarded reads of files at least this large travel by RDMA push
+    // instead of inside the RPC reply (0 = never). 4096 is the measured
+    // RPC/RDMA crossover on Aurora cxi0 (docs/thallium-rpc-vs-rdma/).
+    static inline unsigned long int rdma_threshold_bytes{4096};
+    // Bound on one parent->child RDMA push; on timeout the bytes go inline.
+    static inline int rdma_transfer_timeout_ms{60000};
     static inline int md_enoent_ttl_ms{100};
     static inline bool profile_metrics{false};
     static inline int profile_top_n{0};
@@ -63,7 +72,9 @@ class Constants {
                                                             "-log_type <file/stdout/file_and_stdout> "
                                                             "-log_output_dir <ABS_LOG_OUTPUT_DIR_PATH>"
                                                             "-es <NUM_EXECUTION_STREAMS>"
-                                                            "-max_cacheable_byte_size <MAX_CACHEABLE_BYTE_SIZE>"
+                                                            "-max_cacheable_byte_size <MAX_CACHEABLE_BYTE_SIZE> (default: no limit) "
+                                                            "-rdma_threshold_bytes <bytes, 0=off> (default 4096) "
+                                                            "-rdma_transfer_timeout_ms <positive ms> (default 60000) "
                                                             "-md_enoent_ttl_ms <MD_ENOENT_TTL_MS>"
                                                             "-profile_metrics "
                                                             "-profile_top_n <PROFILE_TOP_N> "

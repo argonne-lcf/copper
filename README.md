@@ -160,7 +160,8 @@ launch_copper_frontier.sh
 [-t log_type]                   # Copper log destination: file / stdout / both
 [-d log_dir_base]               # Base directory for job outputs
 [-T trees]                      # Number of overlay trees
-[-M max_cacheable_byte_size]    # Maximum request size that Copper will cache
+[-M max_cacheable_byte_size]    # Files this large bypass the cache (default: no limit)
+[-Q rdma_threshold_bytes]       # Aurora: forwarded reads this large use RDMA (default 4096, 0=off)
 [-E md_enoent_ttl_ms]           # Exact-path metadata ENOENT TTL in milliseconds
 [-P]                            # Enable aggregate profiling outputs
 [-N profile_top_n]              # Enable top-path profiling with top-N retention

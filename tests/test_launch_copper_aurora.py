@@ -345,6 +345,20 @@ touch {self._q(self.recovery_ran)}
         self.assertIn("-engine_startup_timeout_ms 9000", clush)
         self.assertIn("-parent_ready_timeout_ms 8000", clush)
 
+    def test_cache_limit_and_rdma_threshold_default_to_cu_fuse(self):
+        result = self.run_launcher()
+        self.assertEqual(result.returncode, 0, result.stdout)
+        clush = self.clush_log.read_text()
+        self.assertNotIn("-max_cacheable_byte_size", clush)
+        self.assertNotIn("-rdma_threshold_bytes", clush)
+
+    def test_cache_limit_and_rdma_threshold_reach_cu_fuse(self):
+        result = self.run_launcher("-M", "10485760", "-Q", "0")
+        self.assertEqual(result.returncode, 0, result.stdout)
+        clush = self.clush_log.read_text()
+        self.assertIn("-max_cacheable_byte_size 10485760", clush)
+        self.assertIn("-rdma_threshold_bytes 0", clush)
+
     def test_bare_cxi_endpoint_is_pinned_to_cxi0(self):
         for value in (None, "cxi", "cxi0"):
             self.clush_log.unlink(missing_ok=True)
