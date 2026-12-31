@@ -191,6 +191,27 @@ ax.set(ylabel="ms per node", title="Fig 6. Projected raw network time per node, 
 ax.legend(fontsize=7)
 fig.tight_layout(); fig.savefig(f"{FIG}/f6_projection.png", dpi=150); plt.close(fig)
 
+# ------------------------------------------------------------------ in-Copper A/B (feature branch)
+import json
+AB = json.load(open(os.path.join(ROOT, "exps/02-copper-ab/summary.json")))
+AB_N = sorted({r["n"] for r in AB})
+def ab(n, arm, key):
+    return [r[key] for r in AB if r["n"] == n and r["run"].startswith(arm)]
+fig, ax = plt.subplots(figsize=(7, 3.0))
+for arm, c, off in (("inline", COLOR["rpc"], -.12), ("rdma", COLOR["rdma_push"], .12)):
+    for k, n in enumerate(AB_N):
+        ys = ab(n, arm, "cold_p50")
+        ax.scatter([k + off + j * .06 for j in range(len(ys))], ys, facecolors="none", edgecolors=c, s=26,
+                   label=(arm + " (each run)") if k == 0 else None)
+    ax.plot([k + off + .03 for k in range(len(AB_N))], [min(ab(n, arm, "cold_p50")) for n in AB_N], color=c, lw=1,
+            ls=":", label=arm + " best run")
+ax.annotate("inline-1: first launch,\ncold Lustre", (-.12, max(ab(2, "inline", "cold_p50"))), (0.35, 19.5), fontsize=7,
+            arrowprops=dict(arrowstyle="->", lw=.6))
+ax.set_xticks(range(len(AB_N)), [str(n) for n in AB_N]); ax.set_xlabel("nodes")
+ax.set(ylabel="cold import p50 (s)", title="Fig 7. Copper on the RDMA branch: cold import torch+numpy, -Q 0 (inline) vs default (RDMA)")
+ax.legend(fontsize=7); ax.grid(alpha=.3, axis="y")
+fig.tight_layout(); fig.savefig(f"{FIG}/f7_copper_ab.png", dpi=150); plt.close(fig)
+
 # ------------------------------------------------------------------ PDF
 ss = getSampleStyleSheet()
 body = ParagraphStyle("b", parent=ss["BodyText"], fontSize=9.5, leading=12.5)
@@ -238,6 +259,8 @@ story = [P("Thallium RPC vs RDMA for Copper reads on Aurora", ss["Title"]),
            "with RDMA. RDMA is what makes raising the cache cap viable."),
          P("&bull; Design consequence used for the feature branch: <b>RPC below the crossover, RDMA at or above "
            "it, and no small default cache cap.</b>"),
+         P("&bull; <b>Implemented and measured in Copper</b> (section 5): correct on 2-32 nodes (md5 on every node, "
+           "every run); cold <i>import torch, numpy</i> 4-9% faster at 8-32 nodes; warm import unchanged."),
          P("1. What was compared", h1),
          P("One server process holds a 1 GiB buffer filled with a position-dependent byte pattern. One client "
            "process on another node fetches <i>n</i> bytes, for n = 1 B to 1 GiB in powers of two. That is the "
@@ -319,20 +342,52 @@ story = [P("Thallium RPC vs RDMA for Copper reads on Aurora", ss["Title"]),
            f"by every node directly from Lustre: {profile[4]['miss_gb']:.0f} GB in total. These are the files "
            "where RDMA changes the picture, since tree delivery with inline RPC would cost "
            f"{lat('rpc', big[0][3]) / 1e3:.0f} ms per hop for libtorch_cpu.so."),
-         P("5. What this does not show", h1),
+         P("5. Copper with the feature (in-Copper A/B, job 9293181)", h1),
+         P("Branch <font face='Courier'>feature/thallium-rdma-reads</font>: a child forwarding a read of a regular "
+           "file of known size at or above 4096 B exposes a receive buffer and the parent pushes the bytes with a "
+           "timed RDMA write; smaller files keep the inline RPC; if the push fails or the file outgrew the buffer "
+           "the parent replies inline. No cache size limit by default. One 32-node allocation, run at 2, 8, 16 and "
+           "32 nodes (first N hosts); at each scale Copper was launched four times on the same nodes in the order "
+           "inline, rdma, rdma, inline (<font face='Courier'>-Q 0</font> = inline) so both arms see a cold and a warm "
+           "Lustre. Every run: md5 of all 872 files read through the view on every node against Lustre, cold and "
+           "warm <i>import torch, numpy</i> (1 rank/node), and per-daemon RDMA counters."),
+         fig("f7_copper_ab.png", 3.0 * W / 7),
+         table([["nodes", "run", "cold p50 s", "cold max s", "ranks", "warm p50 s", "RDMA reads", "RDMA GB", "inline fallbacks"]] +
+               [[r["n"], r["run"], f"{r['cold_p50']:.2f}", f"{r['cold_max']:.2f}", r["cold_n"], f"{r['warm_p50']:.2f}",
+                 f"{r['pushed']:,}", f"{r['pushed_GB']:.2f}", r["inline_fb"]] for r in AB],
+               [.07, .11, .11, .11, .08, .11, .13, .11, .17]),
+         Spacer(1, 6),
+         P("&bull; Correct: md5 matched on every node in all 16 runs (" + ", ".join(f"{n}" for n in AB_N) + " nodes), "
+           "and in the RDMA runs every daemon reported pushed reads with zero inline fallbacks.<br/>"
+           "&bull; Cold import with RDMA is " + ", ".join(
+               f"{(sum(ab(n, 'inline', 'cold_p50')) / sum(ab(n, 'rdma', 'cold_p50'))):.2f}x" for n in AB_N[1:]) +
+           f" faster at {', '.join(str(n) for n in AB_N[1:])} nodes (mean of the two runs per arm), i.e. 4-9%. "
+           "At 2 nodes the first (inline) run paid the cold-Lustre cost (21.7 s); between the warm runs RDMA was "
+           f"{min(ab(2, 'rdma', 'cold_p50')):.1f}-{max(ab(2, 'rdma', 'cold_p50')):.1f} s vs "
+           f"{min(ab(2, 'inline', 'cold_p50')):.1f} s inline.<br/>"
+           "&bull; Warm import (all data cached locally) is unchanged (3.8-3.9 s): RDMA only touches forwarded reads.<br/>"
+           "&bull; At 32 nodes one rank of two runs (inline-1 and rdma-3) did not start: PALS reported "
+           "<i>No reply from shepherd after 108s</i> on the same node x4019c6s0b0n0, in both arms, so this is a node "
+           "launch problem, not Copper; the import on the other 31 nodes completed and md5 passed on all 32.<br/>"
+           "&bull; RDMA GB is identical in both RDMA runs at a scale while the read count differs by up to 3%; the "
+           "cause of the count difference was not investigated.<br/>"
+           "&bull; The gain is modest because transfer time is a small part of a cold import (section 4): most of "
+           "it is Python executing imports, metadata round trips and Lustre reads at the roots."),
+         P("6. What this does not show", h1),
          P("&bull; Uncontended only: one client, one server. A Copper parent serves several children at once; "
            "contention was not measured.<br/>&bull; One pair of nodes, one network path.<br/>&bull; The projection "
-           "is raw transfer time only, not end-to-end Copper time. End-to-end effect needs Copper runs with the "
-           "feature, which is the next step.<br/>&bull; The 2-4 KiB step is attributed to Mercury's eager limit "
+           "is raw transfer time only; section 5 measures the end-to-end effect up to 32 nodes, not at 1000+.<br/>&bull; The 2-4 KiB step is attributed to Mercury's eager limit "
            "from timing alone."),
          P("Appendix: sources", h1),
          table([["artifact", "location"],
-                ["benchmark source", "aurora:/lus/flare/projects/datascience/kaushik/thallium-rpc-vs-rdma/src/rpc_vs_rdma_bench.cpp"],
+                ["benchmark source", "src/rpc_vs_rdma_bench.cpp"],
                 ["2-node results", "exps/01-2n-cxi0/results/9292818_rep{1,2,3}.csv"],
-                ["1-core run", "exps/01-2n-cxi0/aborted-9292790-singlecore/"],
+                ["1-core run", "exps/01-2n-cxi0/singlecore/"],
                 ["smoke + control", "exps/00-login-smoke/results/{ok,corrupt}.csv"],
                 ["Copper report", "~/copper-paper/data/aurora/results/2048n-job-9258125/report/copper-report/cluster-current/cluster-report.json"],
-                ["file sizes", "workload/sizes.tsv (stat -L on Aurora)"]],
+                ["file sizes", "workload/sizes.tsv (stat -L on Aurora)"],
+                ["in-Copper A/B", "exps/02-copper-ab/ (job 9293181: checks.tsv, import-*.out, rdma-counters.txt per run)"],
+                ["A/B harness", "tests/auxiliary/rdma-reads-aurora/rdma_ab.pbs"]],
                [.22, .78])]
 
 SimpleDocTemplate(f"{OUT}/thallium_rpc_vs_rdma_report.pdf", pagesize=letter, leftMargin=.75 * inch,

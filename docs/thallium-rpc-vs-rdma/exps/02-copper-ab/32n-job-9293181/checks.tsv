@@ -1,0 +1,29 @@
+PASS	md5_reference	rc=0	872 files
+PASS	inline-1:launch	rc=0	launch_s=11 Launching Copper Gracefully On All Nodes : End
+FAIL	inline-1:import_cold	rc=1	results=31/32 min=17.409 p50=17.828 max=18.747
+PASS	inline-1:import_warm	rc=0	results=32/32 min=3.884 p50=3.929 max=3.995
+PASS	inline-1:md5_all_nodes	rc=0	ok=32/32 md5_s=3
+PASS	inline-1:stop	rc=0	
+PASS	inline-1:daemons_eq_nodes	rc=0	daemons=32 nodes=32
+COUNTERS	daemons=32	threshold_bytes=0 pushed_reads=0 pushed_bytes=0 inline_replies=0 served_pushes=0 served_inline=0
+PASS	rdma-2:launch	rc=0	launch_s=11 Launching Copper Gracefully On All Nodes : End
+PASS	rdma-2:import_cold	rc=0	results=32/32 min=14.987 p50=16.927 max=17.181
+PASS	rdma-2:import_warm	rc=0	results=32/32 min=3.840 p50=3.876 max=4.048
+PASS	rdma-2:md5_all_nodes	rc=0	ok=32/32 md5_s=3
+PASS	rdma-2:stop	rc=0	
+PASS	rdma-2:daemons_eq_nodes	rc=0	daemons=32 nodes=32
+COUNTERS	daemons=32	threshold_bytes=4096 pushed_reads=19273 pushed_bytes=38664046941 inline_replies=0 served_pushes=19273 served_inline=0
+PASS	rdma-3:launch	rc=0	launch_s=11 Launching Copper Gracefully On All Nodes : End
+FAIL	rdma-3:import_cold	rc=1	results=31/32 min=15.834 p50=16.840 max=17.090
+PASS	rdma-3:import_warm	rc=0	results=32/32 min=3.833 p50=3.891 max=3.990
+PASS	rdma-3:md5_all_nodes	rc=0	ok=32/32 md5_s=3
+PASS	rdma-3:stop	rc=0	
+PASS	rdma-3:daemons_eq_nodes	rc=0	daemons=32 nodes=32
+COUNTERS	daemons=32	threshold_bytes=4096 pushed_reads=19940 pushed_bytes=38658291502 inline_replies=0 served_pushes=19940 served_inline=0
+PASS	inline-4:launch	rc=0	launch_s=12 Launching Copper Gracefully On All Nodes : End
+PASS	inline-4:import_cold	rc=0	results=32/32 min=17.833 p50=17.838 max=18.836
+PASS	inline-4:import_warm	rc=0	results=32/32 min=3.876 p50=3.935 max=4.000
+PASS	inline-4:md5_all_nodes	rc=0	ok=32/32 md5_s=3
+PASS	inline-4:stop	rc=0	
+PASS	inline-4:daemons_eq_nodes	rc=0	daemons=32 nodes=32
+COUNTERS	daemons=32	threshold_bytes=0 pushed_reads=0 pushed_bytes=0 inline_replies=0 served_pushes=0 served_inline=0

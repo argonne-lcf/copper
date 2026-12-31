@@ -45,3 +45,17 @@ Copper launched with `-Q 0` (inline) and with the default (RDMA >= 4096 B),
 each arm twice in order inline, rdma, rdma, inline. Checks md5 of all 872
 files through the view on every node, cold/warm `import torch, numpy`, and
 the per-daemon RDMA counters.
+
+Job 9293181 (`exps/02-copper-ab/`, one 32-node allocation run at 2/8/16/32):
+
+| nodes | cold p50 inline (2 runs) | cold p50 RDMA (2 runs) | speedup (means) | warm p50 |
+|---|---|---|---|---|
+| 2 | 21.71* / 6.23 s | 6.64 / 5.81 s | n/a (*cold Lustre) | 3.8 s both |
+| 8 | 8.30 / 8.27 s | 7.55 / 7.62 s | 1.09x | 3.9 s both |
+| 16 | 11.42 / 11.49 s | 10.96 / 11.16 s | 1.04x | 3.9 s both |
+| 32 | 17.83 / 17.84 s | 16.93 / 16.84 s | 1.06x | 3.9 s both |
+
+md5 matched on every node in all 16 runs; every RDMA run used RDMA on every
+daemon with zero inline fallbacks (38.7 GB pushed at 32 nodes). 94/96 checks
+pass: at 32 nodes one rank of two runs (one inline, one RDMA) failed to start
+(`PALS: No reply from shepherd after 108s` on node x4019c6s0b0n0, both arms).
