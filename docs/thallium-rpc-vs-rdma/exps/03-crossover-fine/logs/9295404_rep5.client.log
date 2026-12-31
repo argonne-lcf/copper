@@ -1,0 +1,37 @@
+[client] ofi+cxi://0x07c54600 -> server ofi+cxi://0x07c56600
+[client] registered 1048576 bytes once in 0.049 ms
+rpc                   4032 B  p50        29.72 us     0.136 GB/s  verified
+rpc                   4036 B  p50        29.66 us     0.136 GB/s  verified
+rpc                   4040 B  p50        29.65 us     0.136 GB/s  verified
+rpc                   4044 B  p50        29.68 us     0.136 GB/s  verified
+rpc                   4048 B  p50        29.64 us     0.137 GB/s  verified
+rpc                   4052 B  p50        29.69 us     0.136 GB/s  verified
+rpc                   4056 B  p50        29.64 us     0.137 GB/s  verified
+rpc                   4060 B  p50        29.65 us     0.137 GB/s  verified
+rpc                   4064 B  p50        29.67 us     0.137 GB/s  verified
+rpc                   4068 B  p50        29.79 us     0.137 GB/s  verified
+rpc                   4072 B  p50        62.91 us     0.065 GB/s  verified
+rpc                   4076 B  p50        62.79 us     0.065 GB/s  verified
+rpc                   4080 B  p50        62.73 us     0.065 GB/s  verified
+rpc                   4084 B  p50        62.44 us     0.065 GB/s  verified
+rpc                   4088 B  p50        62.23 us     0.066 GB/s  verified
+rpc                   4092 B  p50        62.40 us     0.066 GB/s  verified
+rpc                   4096 B  p50        62.21 us     0.066 GB/s  verified
+rdma_push             4032 B  p50        53.52 us     0.075 GB/s  verified
+rdma_push             4036 B  p50        53.56 us     0.075 GB/s  verified
+rdma_push             4040 B  p50        53.43 us     0.076 GB/s  verified
+rdma_push             4044 B  p50        53.43 us     0.076 GB/s  verified
+rdma_push             4048 B  p50        53.21 us     0.076 GB/s  verified
+rdma_push             4052 B  p50        53.14 us     0.076 GB/s  verified
+rdma_push             4056 B  p50        53.34 us     0.076 GB/s  verified
+rdma_push             4060 B  p50        53.44 us     0.076 GB/s  verified
+rdma_push             4064 B  p50        53.45 us     0.076 GB/s  verified
+rdma_push             4068 B  p50        53.70 us     0.076 GB/s  verified
+rdma_push             4072 B  p50        53.70 us     0.076 GB/s  verified
+rdma_push             4076 B  p50        53.46 us     0.076 GB/s  verified
+rdma_push             4080 B  p50        53.54 us     0.076 GB/s  verified
+rdma_push             4084 B  p50        53.55 us     0.076 GB/s  verified
+rdma_push             4088 B  p50        53.55 us     0.076 GB/s  verified
+rdma_push             4092 B  p50        53.58 us     0.076 GB/s  verified
+rdma_push             4096 B  p50        53.53 us     0.077 GB/s  verified
+[client] done, verify failures=0

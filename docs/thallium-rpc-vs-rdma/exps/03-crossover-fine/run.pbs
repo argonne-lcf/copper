@@ -1,0 +1,54 @@
+#!/bin/bash
+#PBS -N rpc-rdma-crossover
+#PBS -A datascience
+#PBS -q debug
+#PBS -l select=2
+#PBS -l walltime=00:20:00
+#PBS -l filesystems=home:flare
+#PBS -j oe
+# 2-node fine sweep of the RPC vs RDMA crossover, 2048..8192 B, over cxi://cxi0.
+# Same binary, binding and network as exps/01-2n-cxi0; only the sizes differ (BENCH_SIZES).
+# Server rank on node 0 holds the data; client rank on node 1 pulls it (Copper child <- parent).
+# Both ranks come from ONE mpiexec, so they share the job VNI.
+set -u
+R=/lus/flare/projects/datascience/kaushik/thallium-rpc-vs-rdma
+E=$R/exps/03-crossover-fine
+mkdir -p $E/logs $E/results
+cd $E
+source $R/../copper_tests/copper-rebuild-20261208/env.sh
+BIN=$R/build/rpc_vs_rdma_bench
+NET=${NET:-cxi://cxi0}
+MAX=$((1<<20))
+SZ=${SZ:-$(seq -s, 2048 64 4096),4160,4224,4352,4608,5120,6144,8192}; SZ=${SZ//:/,}  # qsub -v passes lists with :
+export BENCH_SIZES=$SZ
+echo "sizes=$SZ"
+REPS=${REPS:-5}
+mapfile -t H < <(sort -u $PBS_NODEFILE)
+echo "job=$PBS_JOBID hosts=${H[*]} net=$NET reps=$REPS"; date
+env | grep -E '^(FI_|MPICH|CXI|MARGO|HG_)' | sort > logs/env_${PBS_JOBID%%.*}.txt
+
+cat > $E/rank.sh <<'EOF'
+#!/bin/bash
+# rank 0 = server, rank 1 = client
+if [ "${PALS_RANKID}" = "0" ]; then
+  exec "$BIN" server "$NET" "$ADDR" 2> "$LOGP.server.log"
+else
+  exec "$BIN" client "$NET" "$ADDR" "$CSV" "$MAX" "$MODES" 2> "$LOGP.client.log"
+fi
+EOF
+chmod +x $E/rank.sh
+
+rc_all=0
+for rep in $(seq 1 $REPS); do
+  tag=${PBS_JOBID%%.*}_rep$rep
+  export BIN NET MAX MODES=${MODES:-rpc,rdma_push}
+  export ADDR=$E/addr_$tag CSV=$E/results/$tag.csv LOGP=$E/logs/$tag BENCH_MAX_BYTES=$MAX
+  rm -f $ADDR
+  t0=$(date +%s)
+  timeout 600 mpiexec -n 2 -ppn 1 --cpu-bind ${CPUBIND:-list:4-11} $E/rank.sh
+  rc=$?; echo "rep=$rep rc=$rc elapsed=$(( $(date +%s)-t0 ))s"
+  [ $rc -ne 0 ] && rc_all=$rc
+  grep -h "registered\|listening\|->" $LOGP.*.log
+  tail -n 1 $LOGP.client.log
+done
+date; echo "rc_all=$rc_all"

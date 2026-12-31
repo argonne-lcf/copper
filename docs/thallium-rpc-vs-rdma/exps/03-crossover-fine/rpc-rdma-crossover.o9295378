@@ -1,0 +1,35 @@
+sizes=2048,2112,2176,2240,2304,2368,2432,2496,2560,2624,2688,2752,2816,2880,2944,3008,3072,3136,3200,3264,3328,3392,3456,3520,3584,3648,3712,3776,3840,3904,3968,4032,4096,4160,4224,4352,4608,5120,6144,8192
+job=9295378.aurora-pbs-0001.hostmgmt.cm.aurora.alcf.anl.gov hosts=x4302c5s0b0n0.hsn.cm.aurora.alcf.anl.gov x4302c5s1b0n0.hsn.cm.aurora.alcf.anl.gov net=cxi://cxi0 reps=5
+Thu Dec 31 03:03:55 PM UTC 2026
+rep=1 rc=0 elapsed=6s
+[client] ofi+cxi://0x04ab4600 -> server ofi+cxi://0x04ab6600
+[client] registered 1048576 bytes once in 0.046 ms
+[server] registered 1048576 bytes once in 0.056 ms
+[server] cxi://cxi0 listening at ofi+cxi://0x04ab6600
+[client] done, verify failures=0
+rep=2 rc=0 elapsed=5s
+[client] ofi+cxi://0x04ab4600 -> server ofi+cxi://0x04ab6600
+[client] registered 1048576 bytes once in 0.053 ms
+[server] registered 1048576 bytes once in 0.047 ms
+[server] cxi://cxi0 listening at ofi+cxi://0x04ab6600
+[client] done, verify failures=0
+rep=3 rc=0 elapsed=5s
+[client] ofi+cxi://0x04ab4600 -> server ofi+cxi://0x04ab6600
+[client] registered 1048576 bytes once in 0.044 ms
+[server] registered 1048576 bytes once in 0.042 ms
+[server] cxi://cxi0 listening at ofi+cxi://0x04ab6600
+[client] done, verify failures=0
+rep=4 rc=0 elapsed=6s
+[client] ofi+cxi://0x04ab4600 -> server ofi+cxi://0x04ab6600
+[client] registered 1048576 bytes once in 0.048 ms
+[server] registered 1048576 bytes once in 0.049 ms
+[server] cxi://cxi0 listening at ofi+cxi://0x04ab6600
+[client] done, verify failures=0
+rep=5 rc=0 elapsed=5s
+[client] ofi+cxi://0x04ab4600 -> server ofi+cxi://0x04ab6600
+[client] registered 1048576 bytes once in 0.045 ms
+[server] registered 1048576 bytes once in 0.047 ms
+[server] cxi://cxi0 listening at ofi+cxi://0x04ab6600
+[client] done, verify failures=0
+Thu Dec 31 03:04:22 PM UTC 2026
+rc_all=0

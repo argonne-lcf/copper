@@ -212,8 +212,19 @@ static int run_client(const std::string& net, const std::string& addr_file, cons
     std::vector<std::string> modes;
     { std::stringstream ss(modes_csv); std::string m; while(std::getline(ss, m, ',')) if(!m.empty()) modes.push_back(m); }
 
+    // BENCH_SIZES (comma list of byte counts) overrides the default powers of two.
     std::vector<std::size_t> sizes;
-    for(std::size_t n = 1; n <= max_bytes; n <<= 1) sizes.push_back(n);
+    if(const char* list = std::getenv("BENCH_SIZES")) {
+        std::stringstream ss(list); std::string t;
+        while(std::getline(ss, t, ','))
+            if(!t.empty()) {
+                const std::size_t n = std::strtoull(t.c_str(), nullptr, 10);
+                if(n == 0 || n > max_bytes) { std::fprintf(stderr, "[client] bad size %s\n", t.c_str()); return 2; }
+                sizes.push_back(n);
+            }
+    } else {
+        for(std::size_t n = 1; n <= max_bytes; n <<= 1) sizes.push_back(n);
+    }
 
     std::ofstream csv(out);
     csv << "mode,bytes,iters,min_us,p10_us,p50_us,p90_us,max_us,mean_us,p50_GBps,verified,verify_note\n";

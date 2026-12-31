@@ -1,0 +1,36 @@
+sizes=4032,4036,4040,4044,4048,4052,4056,4060,4064,4068,4072,4076,4080,4084,4088,4092,4096
+job=9295404.aurora-pbs-0001.hostmgmt.cm.aurora.alcf.anl.gov hosts=x4510c2s0b0n0.hsn.cm.aurora.alcf.anl.gov x4510c2s1b0n0.hsn.cm.aurora.alcf.anl.gov net=cxi://cxi0 reps=5
+Thu Dec 31 03:07:37 PM UTC 2026
+/var/spool/pbs/mom_priv/jobs/9295404.aurora-pbs-0001.hostmgmt.cm.aurora.alcf.anl.gov.SC: line 30: /lus/flare/projects/datascience/kaushik/thallium-rpc-vs-rdma/exps/03-crossover-fine/rank.sh: Text file busy
+rep=1 rc=0 elapsed=3s
+[client] ofi+cxi://0x07c54600 -> server ofi+cxi://0x07c56600
+[client] registered 1048576 bytes once in 0.054 ms
+[server] registered 1048576 bytes once in 0.055 ms
+[server] cxi://cxi0 listening at ofi+cxi://0x07c56600
+[client] done, verify failures=0
+rep=2 rc=0 elapsed=4s
+[client] ofi+cxi://0x07c54600 -> server ofi+cxi://0x07c56600
+[client] registered 1048576 bytes once in 0.050 ms
+[server] registered 1048576 bytes once in 0.045 ms
+[server] cxi://cxi0 listening at ofi+cxi://0x07c56600
+[client] done, verify failures=0
+rep=3 rc=0 elapsed=3s
+[client] ofi+cxi://0x07c54600 -> server ofi+cxi://0x07c56600
+[client] registered 1048576 bytes once in 0.048 ms
+[server] registered 1048576 bytes once in 0.047 ms
+[server] cxi://cxi0 listening at ofi+cxi://0x07c56600
+[client] done, verify failures=0
+rep=4 rc=0 elapsed=3s
+[client] ofi+cxi://0x07c54600 -> server ofi+cxi://0x07c56600
+[client] registered 1048576 bytes once in 0.046 ms
+[server] registered 1048576 bytes once in 0.049 ms
+[server] cxi://cxi0 listening at ofi+cxi://0x07c56600
+[client] done, verify failures=0
+rep=5 rc=0 elapsed=3s
+[client] ofi+cxi://0x07c54600 -> server ofi+cxi://0x07c56600
+[client] registered 1048576 bytes once in 0.049 ms
+[server] registered 1048576 bytes once in 0.053 ms
+[server] cxi://cxi0 listening at ofi+cxi://0x07c56600
+[client] done, verify failures=0
+Thu Dec 31 03:07:53 PM UTC 2026
+rc_all=0
