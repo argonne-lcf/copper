@@ -1,0 +1,111 @@
+#!/bin/bash
+#PBS -A datascience
+#PBS -l filesystems=home:flare
+#PBS -j oe
+#PBS -N copper-rdma-ab
+# Functional + A/B test of RDMA forwarded reads (feature/thallium-rdma-reads).
+# One job, same nodes, two Copper launches back to back, no -M (no cache
+# limit, so libtorch_cpu.so etc. go through the tree):
+#   arm "inline": -Q 0     every forwarded read inline in the RPC response
+#   arm "rdma"  : default  reads >= 4096 B pushed by the parent with RDMA
+# Per arm: launch -> import cold (first read of every file, through the
+# tree) -> import warm -> md5 of every file the import touches, read through
+# the view on every node, against Lustre (also times a full re-read) -> stop -> rdma counters from each daemon's shutdown log line.
+# ORDER=inline:rdma:rdma:inline (default; Lustre page cache on the roots is
+# warm after the first pass, so each arm runs once early and once late). SCALES=8:16:32 runs the whole
+# sequence on the first N hosts of the allocation for each N (default: all).
+# Submit: qsub -q <queue> -l select=N -l walltime=HH:MM:00 \
+#   -v COPPER_ROOT=<checkout>,OUT=<results dir>,SRC=<python tree>,FILES=<paths list> rdma_ab.pbs
+set -u -o pipefail
+: "${COPPER_ROOT:?}" "${OUT:?}" "${SRC:?}" "${FILES:?}"
+JOBID=${PBS_JOBID%%.*}
+ALLOC=$(sort -u "$PBS_NODEFILE" | wc -l)
+VIEW=/tmp/$USER/copper-rdma
+HERE=$COPPER_ROOT/tests/auxiliary/rdma-reads-aurora  # PBS runs a spooled copy: not dirname $0
+mkdir -p "$OUT"
+exec > >(tee "$OUT/job-$JOBID.log") 2>&1
+ts() { date -u +%H:%M:%S; }
+check() { local ok=FAIL; [[ $2 == 0 ]] && ok=PASS; printf '%s\t%s\trc=%s\t%s\n' "$ok" "$1" "$2" "${3:-}" | tee -a "$CHECKS"; }
+
+set +u; module load oneapi/release/2026.1.0 mpich/prd/5.0.0.aurora_test.87e2045 miniforge3/25.11.0-1 >/dev/null 2>&1; set -u
+source "$COPPER_ROOT/../copper-rebuild-20261208/env.sh"
+MPIEXEC=$(command -v mpiexec)
+export PYTHONNOUSERSITE=1 PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
+B=$COPPER_ROOT/build
+COMMIT="$(cd "$COPPER_ROOT" && git log --oneline -1) $(md5sum "$B/cu_fuse")"
+echo "$(ts) alloc=${ALLOC}n scales=${SCALES:=$ALLOC} order=${ORDER:=inline:rdma:rdma:inline} src=$SRC files=$(wc -l < "$FILES")"
+echo "$COMMIT"
+# Reference checksums straight from Lustre, once per job.
+REF=$OUT/md5-lustre-$JOBID.txt
+xargs -d '\n' md5sum < "$FILES" > "$REF"
+
+run_arm() {  # $1 = run label (arm-pass), $2.. = extra launcher flags
+  local arm=$1; shift
+  local A=$RUN/$arm LOG=$RUN/$arm/copper
+  mkdir -p "$A"
+  export COPPER_RUN_ID=$JOBID-$arm
+  echo "$(ts) ===== arm $arm: launch $*"
+  local t0=$SECONDS
+  # The launcher builds the tree from PBS_NODEFILE: give it only this scale's hosts.
+  PBS_NODEFILE=$RUN/nodefile "$B/launch_copper_aurora.sh" -l 4 -L 5 -O 3 -t file -d "$LOG" -P -s 5 -R 900 -B 2 \
+     -X 300000 -Y 300000 -T auto -a facility -p "$VIEW$SRC/torch/__init__.py" -v "$VIEW" \
+     -D 1 -G 120 -C 120 "$@" > "$A/launch.out" 2>&1
+  local rc=$?
+  check "$arm:launch" $rc "launch_s=$((SECONDS - t0)) $(tail -1 "$A/launch.out" | cut -c1-120)"
+  local JD=$LOG/$JOBID
+  if (( rc == 0 )); then
+    for phase in cold warm; do
+      timeout 900 $MPIEXEC -n $NN -ppn 1 --hostfile "$RUN/hosts.txt" --cpu-bind=list:4 --genvall \
+        --genv=PYTHONPATH="$VIEW$SRC" python3 "$HERE/import_probe.py" "$arm" "$phase" "$VIEW$SRC" \
+        > "$A/import-$phase.out" 2> "$A/import-$phase.err"
+      local irc=$? n
+      n=$(grep -c ^RESULT "$A/import-$phase.out")
+      check "$arm:import_$phase" $(( irc == 0 && n == NN ? 0 : 1 )) \
+        "results=$n/$NN $(grep ^RESULT "$A/import-$phase.out" | cut -f3 | sort -n | awk '{a[NR]=$1}END{if(NR)printf "min=%s p50=%s max=%s",a[1],a[int((NR+1)/2)],a[NR]}')"
+    done
+    # Every node reads every file through the view; any mismatch fails.
+    local m0=$SECONDS
+    clush -f 256 --hostfile "$RUN/hosts.txt" -t 900 \
+      "sed 's|^|$VIEW|' $FILES | xargs -d '\n' md5sum | sed 's|^\([0-9a-f]*\)  $VIEW|\1  |' | diff -q - $REF >/dev/null && echo MD5_OK || echo MD5_BAD" \
+      > "$A/md5-view.txt" 2>&1
+    local ok=$(grep -c MD5_OK "$A/md5-view.txt")
+    check "$arm:md5_all_nodes" $(( ok == NN ? 0 : 1 )) "ok=$ok/$NN md5_s=$((SECONDS - m0))"
+  fi
+  timeout 600 "$B/stop_copper_aurora.sh" --manifest "$JD/daemon-identity.json" --job-id "$PBS_JOBID" \
+    > "$A/stop-receipts.json" 2> "$A/stop.err"
+  check "$arm:stop" $? ""
+  clush -f 256 --hostfile "$RUN/hosts.txt" -t 60 "pkill -u $USER -x cu_fuse; fusermount3 -u -z $VIEW" >/dev/null 2>&1
+  grep -h "rdma reads:" "$JD"/logs/*output.log 2>/dev/null | sed 's/.*rdma reads: //' > "$A/rdma-counters.txt"
+  local nd=$(grep -c . "$A/rdma-counters.txt")
+  check "$arm:daemons_eq_nodes" $(( nd == NN ? 0 : 1 )) "daemons=$nd nodes=$NN"
+  python3 - "$A/rdma-counters.txt" <<'PY' | tee -a "$CHECKS"
+import sys, re
+tot = {}
+lines = open(sys.argv[1]).read().split("\n")
+for l in lines:
+    for k, v in re.findall(r"(\w+)=(\d+)", l):
+        tot[k] = tot.get(k, 0) + int(v) if k != "threshold_bytes" else int(v)
+print("COUNTERS\tdaemons=%d\t%s" % (len([l for l in lines if l]), " ".join(f"{k}={v}" for k, v in tot.items())))
+PY
+}
+
+IFS=":," read -ra ARMS <<< "$ORDER"
+IFS=":," read -ra NS <<< "$SCALES"
+for NN in "${NS[@]}"; do
+  RUN=$OUT/${NN}n-job-$JOBID
+  mkdir -p "$RUN"
+  sort -u "$PBS_NODEFILE" | head -n "$NN" > "$RUN/nodefile"
+  sed 's/\..*//' "$RUN/nodefile" > "$RUN/hosts.txt"
+  echo "$COMMIT" > "$RUN/commit.txt"
+  CHECKS=$RUN/checks.tsv; : > "$CHECKS"
+  check md5_reference $(( $(wc -l < "$REF") == $(wc -l < "$FILES") ? 0 : 1 )) "$(wc -l < "$REF") files"
+  pass=0
+  for arm in "${ARMS[@]}"; do
+    pass=$((pass + 1))
+    case $arm in
+      inline) run_arm "inline-$pass" -Q 0 ;;
+      rdma)   run_arm "rdma-$pass" ;;
+    esac
+  done
+  echo "$(ts) DONE ${NN}n: $(grep -c ^PASS "$CHECKS") PASS, $(grep -c ^FAIL "$CHECKS") FAIL"
+done
