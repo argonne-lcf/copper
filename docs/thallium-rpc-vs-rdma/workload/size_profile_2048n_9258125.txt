@@ -1,0 +1,17 @@
+bin                      files  MB/copy   misses  miss GB  %missB
+<4KB                       289      0.4   571660     0.79     2.1
+4-64KB                     504      8.9   998439    17.25    45.6
+64KB-1MB                    74      8.8   146274    17.07    45.1
+1-10MB                       1      1.5     1882     2.76     7.3
+>=10MB (Lustre bypass)       4    484.1     7778   930.20     0.0
+cacheable miss bytes total 37.86 GB over 1718255 miss transfers
+   419.9MB miss=1973 torch/lib/libtorch_cpu.so
+    31.3MB miss=1923 torch/lib/libtorch_python.so
+    22.7MB miss=1943 numpy.libs/libscipy_openblas64_-4b78795a.so
+    10.1MB miss=1939 numpy/_core/_multiarray_umath.cpython-312-x86_64-linux-gnu.so
+     1.5MB miss=1882 torch/lib/libc10.so
+     0.4MB miss=1985 torch/__pycache__/_torch_docs.cpython-312.pyc
+     0.4MB miss=2028 torch/__pycache__/_meta_registrations.cpython-312.pyc
+     0.3MB miss=1974 torch/distributed/__pycache__/distributed_c10d.cpython-312.pyc
+     0.3MB miss=1999 torch/_refs/__pycache__/__init__.cpython-312.pyc
+     0.3MB miss=1980 torch/nn/functional.py

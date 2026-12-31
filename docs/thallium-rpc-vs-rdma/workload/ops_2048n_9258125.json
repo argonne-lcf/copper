@@ -1,0 +1,122 @@
+{
+ "init": {
+  "calls": 2046,
+  "cum_s": 99213.126196578,
+  "avg_us": 48491264.02569795,
+  "hits": 0,
+  "miss": 0,
+  "src_data": 0,
+  "src_tree": 0,
+  "src_bypass": 0
+ },
+ "read": {
+  "calls": 8404968,
+  "cum_s": 92393.890330919,
+  "avg_us": 10992.77121946437,
+  "hits": 6678935,
+  "miss": 1726033,
+  "src_data": 8404968,
+  "src_tree": 0,
+  "src_bypass": 0
+ },
+ "getattr": {
+  "calls": 653885232,
+  "cum_s": 79698.042305836,
+  "avg_us": 121.88383894535791,
+  "hits": 647737134,
+  "miss": 3991614,
+  "src_data": 0,
+  "src_tree": 0,
+  "src_bypass": 0
+ },
+ "readdir": {
+  "calls": 548328,
+  "cum_s": 1491.118556796,
+  "avg_us": 2719.391599181512,
+  "hits": 293747,
+  "miss": 254581,
+  "src_data": 0,
+  "src_tree": 548328,
+  "src_bypass": 0
+ },
+ "destroy": {
+  "calls": 2046,
+  "cum_s": 502.796334306,
+  "avg_us": 245746.00894721405,
+  "hits": 0,
+  "miss": 0,
+  "src_data": 0,
+  "src_tree": 0,
+  "src_bypass": 0
+ },
+ "ioctl": {
+  "calls": 3531396,
+  "cum_s": 31.878119557,
+  "avg_us": 9.02705886199112,
+  "hits": 0,
+  "miss": 0,
+  "src_data": 0,
+  "src_tree": 0,
+  "src_bypass": 0
+ },
+ "release": {
+  "calls": 3572316,
+  "cum_s": 0.103556453,
+  "avg_us": 0.028988603751739766,
+  "hits": 0,
+  "miss": 0,
+  "src_data": 0,
+  "src_tree": 0,
+  "src_bypass": 0
+ },
+ "flush": {
+  "calls": 3572316,
+  "cum_s": 0.084956781,
+  "avg_us": 0.023781989331290963,
+  "hits": 0,
+  "miss": 0,
+  "src_data": 0,
+  "src_tree": 0,
+  "src_bypass": 0
+ },
+ "open": {
+  "calls": 3572316,
+  "cum_s": 0.081961053,
+  "avg_us": 0.022943393865492302,
+  "hits": 0,
+  "miss": 0,
+  "src_data": 0,
+  "src_tree": 0,
+  "src_bypass": 0
+ },
+ "lock": {
+  "calls": 3572316,
+  "cum_s": 0.072084383,
+  "avg_us": 0.02017861325817761,
+  "hits": 0,
+  "miss": 0,
+  "src_data": 0,
+  "src_tree": 0,
+  "src_bypass": 0
+ },
+ "releasedir": {
+  "calls": 548328,
+  "cum_s": 0.012802639,
+  "avg_us": 0.023348504909470245,
+  "hits": 0,
+  "miss": 0,
+  "src_data": 0,
+  "src_tree": 0,
+  "src_bypass": 0
+ },
+ "opendir": {
+  "calls": 548328,
+  "cum_s": 0.01187632,
+  "avg_us": 0.02165915291577304,
+  "hits": 0,
+  "miss": 0,
+  "src_data": 0,
+  "src_tree": 0,
+  "src_bypass": 0
+ }
+}

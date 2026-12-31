@@ -1,0 +1,9 @@
+[client] ofi+cxi://0x00f12400 -> server ofi+cxi://0x00f16600
+[client] registered 1073741824 bytes once in 7.166 ms
+rpc                      1 B  p50     28177.72 us     0.000 GB/s  verified
+rpc                      2 B  p50     28260.39 us     0.000 GB/s  verified
+rpc                      4 B  p50     28260.70 us     0.000 GB/s  verified
+rpc                      8 B  p50     28455.01 us     0.000 GB/s  verified
+rpc                     16 B  p50     28147.01 us     0.000 GB/s  verified
+rpc                     32 B  p50     28414.07 us     0.000 GB/s  verified
+rpc                     64 B  p50     28352.54 us     0.000 GB/s  verified

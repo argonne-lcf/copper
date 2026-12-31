@@ -1,0 +1,50 @@
+#!/bin/bash
+#PBS -N thallium-rpc-vs-rdma-2n
+#PBS -A datascience
+#PBS -q debug
+#PBS -l select=2
+#PBS -l walltime=00:45:00
+#PBS -l filesystems=home:flare
+#PBS -j oe
+# 2-node Thallium RPC vs RDMA, 1 B .. 1 GiB, over cxi://cxi0 (the NIC Copper pins).
+# Server rank on node 0 holds the data; client rank on node 1 pulls it (Copper child <- parent).
+# Both ranks come from ONE mpiexec, so they share the job VNI.
+set -u
+R=/lus/flare/projects/datascience/kaushik/thallium-rpc-vs-rdma
+E=$R/exps/01-2n-cxi0
+mkdir -p $E/logs $E/results
+cd $E
+source $R/../copper_tests/copper-rebuild-20261208/env.sh
+BIN=$R/build/rpc_vs_rdma_bench
+NET=${NET:-cxi://cxi0}
+MAX=$((1<<30))
+REPS=${REPS:-3}
+mapfile -t H < <(sort -u $PBS_NODEFILE)
+echo "job=$PBS_JOBID hosts=${H[*]} net=$NET reps=$REPS"; date
+env | grep -E '^(FI_|MPICH|CXI|MARGO|HG_)' | sort > logs/env_${PBS_JOBID%%.*}.txt
+
+cat > $E/rank.sh <<'EOF'
+#!/bin/bash
+# rank 0 = server, rank 1 = client
+if [ "${PALS_RANKID}" = "0" ]; then
+  exec "$BIN" server "$NET" "$ADDR" 2> "$LOGP.server.log"
+else
+  exec "$BIN" client "$NET" "$ADDR" "$CSV" "$MAX" "$MODES" 2> "$LOGP.client.log"
+fi
+EOF
+chmod +x $E/rank.sh
+
+rc_all=0
+for rep in $(seq 1 $REPS); do
+  tag=${PBS_JOBID%%.*}_rep$rep
+  export BIN NET MAX MODES=${MODES:-rpc,rdma_pull,rdma_push,rdma_pull_reg}
+  export ADDR=$E/addr_$tag CSV=$E/results/$tag.csv LOGP=$E/logs/$tag BENCH_MAX_BYTES=$MAX
+  rm -f $ADDR
+  t0=$(date +%s)
+  timeout 1500 mpiexec -n 2 -ppn 1 --cpu-bind ${CPUBIND:-list:4-11} $E/rank.sh
+  rc=$?; echo "rep=$rep rc=$rc elapsed=$(( $(date +%s)-t0 ))s"
+  [ $rc -ne 0 ] && rc_all=$rc
+  grep -h "registered\|listening\|->" $LOGP.*.log
+  tail -n 1 $LOGP.client.log
+done
+date; echo "rc_all=$rc_all"
