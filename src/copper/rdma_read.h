@@ -25,6 +25,7 @@
 // longer write to it. Callers hold the Receiver in a shared_ptr and keep it
 // alive with any forward they abandon (see abandon_forward).
 
+#include <algorithm>
 #include <atomic>
 #include <cerrno>
 #include <cstddef>
@@ -117,16 +118,30 @@ inline Reply collect(Reply reply, Receiver& receiver) {
     return reply;
 }
 
+// Largest reply payload sent inline in an RPC response. Mercury moves a large
+// response as one RMA "extra payload" transfer, and on cxi a single RMA over
+// 4 GiB fails (fi_readmsg -EMSGSIZE); the failure surfaces on the child as a
+// forward that never completes (job 9295605, 4.8 GB libtorch_cpu.so with
+// -Q 0; reproduced in docs/thallium-rpc-vs-rdma/exps/04-large-files). 3 GiB
+// inline was measured to work; 2 GiB leaves margin. Larger files are pushed
+// in chunks, or, when they cannot be pushed, refused with -EFBIG so the
+// reader falls back to the underlying filesystem.
+inline constexpr std::uint64_t max_inline_bytes = std::uint64_t(2) << 30;
+// Largest single RDMA transfer of a push (same 4 GiB per-RMA limit).
+inline constexpr std::uint64_t max_push_chunk_bytes = std::uint64_t(1) << 30;
+
 // Parent side: returns the reply for rpc_readfile_push. Never throws. When
 // the bytes go inline although the status is a success, `inline_reason`
 // says why (empty when they were pushed or the status is an error).
+// `max_chunk` is a parameter so tests can exercise chunking with small files.
 inline Reply deliver(tl::engine engine,
 const tl::endpoint& receiver_ep,
 const tl::bulk& remote,
 const std::uint64_t capacity,
 Reply fetched,
 const double timeout_ms,
-std::string& inline_reason) noexcept {
+std::string& inline_reason,
+const std::uint64_t max_chunk = max_push_chunk_bytes) noexcept {
     inline_reason.clear();
     if(fetched.first < 0)
         return Reply(fetched.first, {});
@@ -138,7 +153,11 @@ std::string& inline_reason) noexcept {
     } else {
         try {
             tl::bulk local = engine.expose({{fetched.second.data(), size}}, tl::bulk_mode::read_only);
-            remote.on(receiver_ep).select(0, size).timed(timeout_ms) << local.select(0, size);
+            const auto chunk = static_cast<std::size_t>(std::max<std::uint64_t>(1, max_chunk));
+            for(std::size_t off = 0; off < size; off += chunk) {
+                const std::size_t n = std::min(chunk, size - off);
+                remote.on(receiver_ep).select(off, n).timed(timeout_ms) << local.select(off, n);
+            }
             stats.served_pushes.fetch_add(1, std::memory_order_relaxed);
             return Reply(static_cast<ssize_t>(size), {});
         } catch(const tl::timeout&) {
@@ -146,6 +165,10 @@ std::string& inline_reason) noexcept {
         } catch(const std::exception& ex) {
             inline_reason = std::string("RDMA push failed: ") + ex.what();
         }
+    }
+    if(size > max_inline_bytes) {
+        inline_reason += "; too large to reply inline, replying -EFBIG";
+        return Reply(-EFBIG, {});
     }
     stats.served_inline.fetch_add(1, std::memory_order_relaxed);
     return Reply(static_cast<ssize_t>(size), std::move(fetched.second));

@@ -18,6 +18,9 @@
 #include <filesystem>
 #include <fstream>
 #include <memory>
+#include <string>
+#include <unordered_set>
+#include <mutex>
 #include <thread>
 
 namespace tl = thallium;
@@ -227,6 +230,17 @@ static int cu_fuse_getattr(const char* path_, struct stat* stbuf, struct fuse_fi
     ProfileSource::metadata, path_string, start, Constants::fs_operation_success);
 }
 
+// Paths the tree answered -EFBIG for (too large for one reply): later reads
+// go straight to the underlying filesystem instead of re-asking the tree,
+// which would re-fetch the whole file for every 512 KiB FUSE read.
+static std::mutex too_large_for_tree_mutex;
+static std::unordered_set<std::string> too_large_for_tree;
+
+static bool is_too_large_for_tree(const std::string& path) {
+    std::lock_guard<std::mutex> lock(too_large_for_tree_mutex);
+    return too_large_for_tree.count(path) != 0;
+}
+
 static int cu_fuse_read(const char* path_, char* buf, const size_t size, const off_t offset, struct fuse_file_info* fi) {
     LOG(DEBUG, COPPER_OPERATION_LOG_TAG) << " " << std::endl;
     auto [path_string, start] = Metric::start_cache_operation(OperationFunction::read, path_);
@@ -244,31 +258,37 @@ static int cu_fuse_read(const char* path_, char* buf, const size_t size, const o
     LOG(DEBUG, COPPER_OPERATION_LOG_TAG) << "requested offset: " << offset << std::endl;
     LOG(DEBUG, COPPER_OPERATION_LOG_TAG) << "requested size: " << size << std::endl;
 
+    // Reads the requested slice straight from the underlying filesystem.
+    const auto bypass_read = [&]() {
+        int fd = open(path_string.c_str(), O_RDONLY | O_CLOEXEC);
+        if(fd == -1) {
+            return Metric::stop_cache_operation(OperationFunction::read, OperationResult::neg,
+            ProfileSource::data, path_string, start, -errno);
+        }
+        ssize_t res = pread(fd, buf, size, offset);
+        const int saved_errno = errno;
+        const int close_result = close(fd);
+        if(res == -1) {
+            res = -saved_errno;
+        } else if(close_result == -1) {
+            res = -errno;
+        }
+
+        return Metric::stop_cache_operation(OperationFunction::read,
+        res < 0 ? OperationResult::neg : OperationResult::success,
+        ProfileSource::bypass, path_string, start, res);
+    };
+
     auto md_entry = CacheTables::md_cache_table.get(path_string);
     if(md_entry.has_value()) {
         struct stat* md_st = (struct stat*)md_entry->get_vec().data();
         if(md_st->st_size >= Constants::max_cacheable_byte_size) {
             LOG(DEBUG, COPPER_OPERATION_LOG_TAG) << "file larger than max cacheable size... going to lustre" << std::endl;
-
-            int fd = open(path_string.c_str(), O_RDONLY | O_CLOEXEC);
-            if(fd == -1) {
-                return Metric::stop_cache_operation(OperationFunction::read, OperationResult::neg,
-                ProfileSource::data, path_string, start, -errno);
-            }
-            ssize_t res = pread(fd, buf, size, offset);
-            const int saved_errno = errno;
-            const int close_result = close(fd);
-            if(res == -1) {
-                res = -saved_errno;
-            } else if(close_result == -1) {
-                res = -errno;
-            }
-
-            return Metric::stop_cache_operation(OperationFunction::read,
-            res < 0 ? OperationResult::neg : OperationResult::success,
-            ProfileSource::bypass, path_string, start, res);
+            return bypass_read();
         }
     }
+    if(is_too_large_for_tree(path_string))
+        return bypass_read();
 
     // Copy only the requested slice out of the cache. The cached value is the
     // whole file; copying it per FUSE read (512 KiB at a time) made reading a
@@ -290,6 +310,15 @@ static int cu_fuse_read(const char* path_, char* buf, const size_t size, const o
         TIME_RPC_FUSE_THREAD(ServerLocalCacheProvider::read_final_return_type rpc_readfile_response =
                              ServerLocalCacheProvider::rpc_readfile.on(engine->self())(true, path_string));
 
+        if(rpc_readfile_response == -EFBIG) {
+            // The tree cannot carry this file in one reply (RdmaRead::max_inline_bytes): read it directly.
+            LOG(INFO) << "file too large for the tree, reading the underlying filesystem: " << path_string << std::endl;
+            {
+                std::lock_guard<std::mutex> lock(too_large_for_tree_mutex);
+                too_large_for_tree.insert(path_string);
+            }
+            return bypass_read();
+        }
         if(rpc_readfile_response < 0) {
             LOG(WARNING) << "failed to passthrough readfile" << std::endl;
             return Metric::stop_cache_operation(OperationFunction::read, OperationResult::neg,

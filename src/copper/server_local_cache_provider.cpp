@@ -9,6 +9,7 @@
 #include <cassert>
 #include <functional>
 #include <optional>
+#include <type_traits>
 #include <thread>
 #include <type_traits>
 #include <abt.h>
@@ -955,6 +956,16 @@ typename Ops::Reply resolve_path(const tl::request& req, const tl::engine& engin
 template <typename Ops>
 void serve_path_rpc(const tl::request& req, const tl::engine& engine, const bool dest, const std::string& path_string) {
     const typename Ops::Reply reply = resolve_path<Ops>(req, engine, dest, path_string);
+    if constexpr(std::is_same_v<Ops, ReadOps>) {
+        // An inline reply this large cannot be delivered (see RdmaRead::max_inline_bytes):
+        // tell the child to read the file from the underlying filesystem instead.
+        if(!dest && reply.second.size() > RdmaRead::max_inline_bytes) {
+            LOG(WARNING, Ops::tag) << Ops::name << " for path " << path_string << ": " << reply.second.size()
+                                   << " bytes is too large to reply inline, replying " << -EFBIG << std::endl;
+            TIME_RPC(req.respond(typename Ops::Reply(-EFBIG, {})));
+            return;
+        }
+    }
     if(!dest) {
         LOG(DEBUG, Ops::tag) << "payload size: " << reply.second.size() << std::endl;
         TIME_RPC(req.respond(reply));

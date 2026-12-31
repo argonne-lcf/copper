@@ -52,11 +52,12 @@ int main(int argc, char** argv) {
     files["/empty"] = RdmaRead::Reply(0, {});
     files["/missing"] = RdmaRead::Reply(-ENOENT, {});
     std::string last_reason;
+    std::uint64_t chunk = RdmaRead::max_push_chunk_bytes;
 
     tl::remote_procedure push = engine.define("rpc_readfile_push",
     [&](const tl::request& req, const std::string& path, tl::bulk& remote, std::uint64_t capacity) {
         RdmaRead::Reply fetched = files.at(path);
-        req.respond(RdmaRead::deliver(engine, req.get_endpoint(), remote, capacity, std::move(fetched), 10000, last_reason));
+        req.respond(RdmaRead::deliver(engine, req.get_endpoint(), remote, capacity, std::move(fetched), 10000, last_reason, chunk));
     });
     const tl::endpoint self = engine.lookup(static_cast<std::string>(engine.self()));
 
@@ -76,6 +77,15 @@ int main(int argc, char** argv) {
         CHECK(RdmaRead::stats.pushed_reads == 1 && RdmaRead::stats.served_pushes == 1);
         CHECK(RdmaRead::stats.pushed_bytes == (3 << 20));
     }
+    {   // Chunked push (cxi limits one RMA to 4 GiB; Copper pushes 1 GiB chunks): 3 MiB in 1 MiB - 1 chunks.
+        chunk = (1 << 20) - 1;
+        auto [raw, got] = read("/big", 3 << 20);
+        chunk = RdmaRead::max_push_chunk_bytes;
+        CHECK(raw.first == (3 << 20) && raw.second.empty());
+        CHECK(got.first == (3 << 20) && got.second == files["/big"].second);
+        CHECK(last_reason.empty());
+        CHECK(RdmaRead::stats.pushed_reads == 2 && RdmaRead::stats.served_pushes == 2);
+    }
     {   // Buffer larger than the file (file shrank): the exact size comes back.
         auto [raw, got] = read("/big", 4 << 20);
         CHECK(raw.second.empty() && got.second == files["/big"].second);
@@ -86,6 +96,10 @@ int main(int argc, char** argv) {
         CHECK(got.second == files["/grew"].second);
         CHECK(last_reason.find("receive buffer 4096") != std::string::npos);
         CHECK(RdmaRead::stats.inline_replies == 1 && RdmaRead::stats.served_inline == 1);
+    }
+    {   // Inline limit sits below the 4 GiB per-RMA limit, push chunks too.
+        CHECK(RdmaRead::max_inline_bytes < (std::uint64_t(4) << 30));
+        CHECK(RdmaRead::max_push_chunk_bytes < (std::uint64_t(4) << 30));
     }
     {   // Empty file and error status pass through.
         auto [raw, got] = read("/empty", 4096);
